@@ -1,0 +1,40 @@
+mod gcode;
+mod grbl;
+mod svg_io;
+mod types;
+mod ui;
+mod vectorizer;
+
+use eframe::egui;
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Pen Plotter G-Code Editor (GRBL)")
+            .with_inner_size([1360.0, 860.0])
+            .with_min_inner_size([960.0, 620.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Pen Plotter G-Code Editor",
+        options,
+        Box::new(|cc| {
+            configure_lasergrbl_dark_theme(&cc.egui_ctx);
+            Ok(Box::new(ui::PlotterApp::new(cc)))
+        }),
+    )
+}
+
+fn configure_lasergrbl_dark_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = egui::Color32::from_rgb(19, 24, 30);
+    visuals.panel_fill = egui::Color32::from_rgb(24, 30, 38);
+    visuals.extreme_bg_color = egui::Color32::from_rgb(14, 18, 23);
+    visuals.faint_bg_color = egui::Color32::from_rgb(30, 38, 48);
+    visuals.selection.bg_fill = egui::Color32::from_rgb(36, 118, 182);
+    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 45, 57);
+    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 62, 78);
+    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(41, 128, 185);
+    ctx.set_visuals(visuals);
+}

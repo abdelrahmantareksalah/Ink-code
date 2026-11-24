@@ -1,5 +1,0 @@
-numpy>=1.24.0
-svgpathtools>=1.5.0
-opencv-python>=4.8.0
-PyQt5
-serial

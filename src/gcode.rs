@@ -1,0 +1,718 @@
+use std::fmt::Write as _;
+
+use crate::types::{
+    deg_to_rad, BedSettings, PaperPreset, PenMechanism, PenSettings, PlotStats, Point2, Polyline,
+    ToolpathSegment, TransformSettings, VectorDocument,
+};
+use crate::vectorizer::generate_polygon_hatch;
+
+/// Transform raw vector polylines into physical bed coordinates (mm, Y-up CNC space).
+pub fn transform_vector_to_bed(
+    doc: &VectorDocument,
+    transform: &TransformSettings,
+    pen: &PenSettings,
+    include_hatch_fill: bool,
+) -> Vec<Polyline> {
+    let Some((bmin, bmax)) = doc.bounds() else {
+        return Vec::new();
+    };
+
+    let raw_w = (bmax.x - bmin.x).max(1e-6);
+    let raw_h = (bmax.y - bmin.y).max(1e-6);
+    let center_x = bmin.x + raw_w * 0.5;
+    let center_y = bmin.y + raw_h * 0.5;
+
+    let rad = deg_to_rad(transform.rotation_deg);
+    let cos_a = rad.cos();
+    let sin_a = rad.sin();
+
+    let scale_mh = if transform.mirror_h { -1.0 } else { 1.0 };
+    // Convert Y-down image/SVG coordinates into Y-up CNC coordinates unless flipped
+    let base_mv = if doc.y_down { -1.0 } else { 1.0 };
+    let scale_mv = if transform.mirror_v { -base_mv } else { base_mv };
+
+    let mut rotated: Vec<Polyline> = Vec::with_capacity(doc.polylines.len());
+    let mut r_min_x = f64::INFINITY;
+    let mut r_max_x = f64::NEG_INFINITY;
+    let mut r_min_y = f64::INFINITY;
+    let mut r_max_y = f64::NEG_INFINITY;
+
+    for poly in &doc.polylines {
+        if poly.len() < 2 {
+            continue;
+        }
+        let mut new_poly = Vec::with_capacity(poly.len());
+        for pt in poly {
+            let rx = (pt.x - center_x) * scale_mh;
+            let ry = (pt.y - center_y) * scale_mv;
+            let tx = rx * cos_a - ry * sin_a;
+            let ty = rx * sin_a + ry * cos_a;
+            r_min_x = r_min_x.min(tx);
+            r_max_x = r_max_x.max(tx);
+            r_min_y = r_min_y.min(ty);
+            r_max_y = r_max_y.max(ty);
+            new_poly.push(Point2::new(tx, ty));
+        }
+        rotated.push(new_poly);
+    }
+
+    if rotated.is_empty() {
+        return Vec::new();
+    }
+
+    let rot_w = (r_max_x - r_min_x).max(1e-6);
+    let rot_h = (r_max_y - r_min_y).max(1e-6);
+
+    let (scale_x, scale_y) = match transform.paper_preset {
+        PaperPreset::Original1to1 => (1.0, 1.0),
+        PaperPreset::CustomFree => {
+            if transform.custom_width_mm > 0.0 && transform.custom_height_mm > 0.0 {
+                if transform.keep_aspect_ratio {
+                    let s = (transform.custom_width_mm / rot_w)
+                        .min(transform.custom_height_mm / rot_h);
+                    (s, s)
+                } else {
+                    (
+                        transform.custom_width_mm / rot_w,
+                        transform.custom_height_mm / rot_h,
+                    )
+                }
+            } else {
+                (1.0, 1.0)
+            }
+        }
+        preset => {
+            if let Some((pw, ph)) = preset.dimensions_mm() {
+                let usable_w = (pw - 2.0 * transform.margin_mm).max(1.0);
+                let usable_h = (ph - 2.0 * transform.margin_mm).max(1.0);
+                let s = (usable_w / rot_w).min(usable_h / rot_h);
+                (s, s)
+            } else {
+                (1.0, 1.0)
+            }
+        }
+    };
+
+    let mut transformed: Vec<Polyline> = rotated
+        .into_iter()
+        .map(|poly| {
+            poly.into_iter()
+                .map(|p| {
+                    Point2::new(
+                        ((transform.anchor_x + p.x * scale_x) * 100.0).round() / 100.0,
+                        ((transform.anchor_y + p.y * scale_y) * 100.0).round() / 100.0,
+                    )
+                })
+                .collect()
+        })
+        .collect();
+
+    if include_hatch_fill && pen.fill_shapes {
+        let mut hatches = generate_polygon_hatch(&transformed, pen.pen_tip_mm.max(0.2));
+        transformed.append(&mut hatches);
+    }
+
+    if pen.optimize_paths {
+        transformed = optimize_polyline_order(transformed);
+    }
+
+    transformed
+}
+
+/// Greedy Nearest-Neighbor path ordering with polyline reversal to minimize pen-up travel.
+pub fn optimize_polyline_order(mut polylines: Vec<Polyline>) -> Vec<Polyline> {
+    polylines.retain(|p| p.len() >= 2);
+    if polylines.len() <= 2 {
+        return polylines;
+    }
+
+    let n = polylines.len();
+    let mut used = vec![false; n];
+    let mut ordered = Vec::with_capacity(n);
+    let mut cursor = Point2::new(0.0, 0.0);
+
+    for _ in 0..n {
+        let mut best_idx = 0usize;
+        let mut best_rev = false;
+        let mut best_dist = f64::INFINITY;
+
+        for (i, poly) in polylines.iter().enumerate() {
+            if used[i] {
+                continue;
+            }
+            let d_start = cursor.dist(poly[0]);
+            if d_start < best_dist {
+                best_dist = d_start;
+                best_idx = i;
+                best_rev = false;
+            }
+            let d_end = cursor.dist(*poly.last().unwrap());
+            if d_end < best_dist {
+                best_dist = d_end;
+                best_idx = i;
+                best_rev = true;
+            }
+        }
+
+        used[best_idx] = true;
+        let mut chosen = std::mem::take(&mut polylines[best_idx]);
+        if best_rev {
+            chosen.reverse();
+        }
+        cursor = *chosen.last().unwrap();
+        ordered.push(chosen);
+    }
+
+    ordered
+}
+
+/// Generate GRBL Pen Plotter G-code, preview segments, and plot statistics.
+pub fn generate_gcode(
+    polylines: &[Polyline],
+    pen: &PenSettings,
+    bed: &BedSettings,
+) -> (String, Vec<ToolpathSegment>, PlotStats) {
+    let mut stats = compute_polyline_stats(polylines, pen, bed);
+    let est_time_str = stats.formatted_time();
+
+    let mut out = String::with_capacity(polylines.len() * 180 + 512);
+    let mut segments = Vec::new();
+    let mut line_no = 0usize;
+
+    let push_line = |buf: &mut String, line_no: &mut usize, s: &str| {
+        buf.push_str(s);
+        buf.push('\n');
+        *line_no += 1;
+    };
+
+    push_line(
+        &mut out,
+        &mut line_no,
+        &format!("; --- Pen Plotter G-Code Editor (GRBL) ---"),
+    );
+    push_line(
+        &mut out,
+        &mut line_no,
+        &format!(
+            "; Paths: {} | Draw: {:.1}mm | Travel: {:.1}mm | Est. Time: {}",
+            stats.path_count, stats.draw_distance_mm, stats.travel_distance_mm, est_time_str
+        ),
+    );
+    push_line(&mut out, &mut line_no, "G21 ; Units: millimeters");
+    push_line(&mut out, &mut line_no, "G90 ; Positioning: absolute");
+
+    emit_pen_up(&mut out, &mut line_no, pen, "Initial Pen UP");
+    push_line(
+        &mut out,
+        &mut line_no,
+        &format!("G0 X0.00 Y0.00 F{} ; Move to origin", pen.travel_rate),
+    );
+    push_line(&mut out, &mut line_no, "");
+
+    let mut cursor = Point2::new(0.0, 0.0);
+
+    for (idx, poly) in polylines.iter().enumerate() {
+        if poly.len() < 2 {
+            continue;
+        }
+        push_line(&mut out, &mut line_no, &format!("; --- Path #{} ---", idx + 1));
+        let start = poly[0];
+
+        // Rapid travel to path start (pen UP)
+        let travel_line = line_no;
+        match pen.mechanism {
+            PenMechanism::ServoPwm => {
+                push_line(
+                    &mut out,
+                    &mut line_no,
+                    &format!("G0 X{:.2} Y{:.2} F{}", start.x, start.y, pen.travel_rate),
+                );
+            }
+            PenMechanism::ZAxis | PenMechanism::CombinedServoAndZ => {
+                push_line(
+                    &mut out,
+                    &mut line_no,
+                    &format!(
+                        "G0 X{:.2} Y{:.2} Z{:.2} F{}",
+                        start.x, start.y, pen.z_up_mm, pen.travel_rate
+                    ),
+                );
+            }
+        }
+        if cursor.dist(start) > 1e-4 {
+            segments.push(ToolpathSegment {
+                from: cursor,
+                to: start,
+                is_draw: false,
+                gcode_line: travel_line,
+            });
+        }
+        cursor = start;
+
+        // Pen DOWN
+        emit_pen_down(&mut out, &mut line_no, pen);
+
+        // Draw polyline segments
+        let mut first_draw = true;
+        for &pt in &poly[1..] {
+            let draw_line = line_no;
+            if first_draw {
+                push_line(
+                    &mut out,
+                    &mut line_no,
+                    &format!("G1 X{:.2} Y{:.2} F{}", pt.x, pt.y, pen.feed_rate),
+                );
+                first_draw = false;
+            } else {
+                push_line(
+                    &mut out,
+                    &mut line_no,
+                    &format!("G1 X{:.2} Y{:.2}", pt.x, pt.y),
+                );
+            }
+            segments.push(ToolpathSegment {
+                from: cursor,
+                to: pt,
+                is_draw: true,
+                gcode_line: draw_line,
+            });
+            cursor = pt;
+        }
+
+        // Pen UP
+        emit_pen_up(&mut out, &mut line_no, pen, "Lift Pen");
+        push_line(&mut out, &mut line_no, "");
+    }
+
+    push_line(&mut out, &mut line_no, "; --- End of Job ---");
+    emit_pen_up(&mut out, &mut line_no, pen, "Final Pen UP");
+    if pen.return_home_at_end {
+        let home_line = line_no;
+        push_line(
+            &mut out,
+            &mut line_no,
+            &format!("G0 X0.00 Y0.00 F{} ; Return Home", pen.travel_rate),
+        );
+        let origin = Point2::new(0.0, 0.0);
+        if cursor.dist(origin) > 1e-4 {
+            segments.push(ToolpathSegment {
+                from: cursor,
+                to: origin,
+                is_draw: false,
+                gcode_line: home_line,
+            });
+        }
+    }
+    if pen.disable_motors_at_end {
+        push_line(&mut out, &mut line_no, "M84 ; Disable steppers");
+    }
+
+    stats.draw_segments = segments.iter().filter(|s| s.is_draw).count();
+    stats.travel_segments = segments.iter().filter(|s| !s.is_draw).count();
+
+    (out, segments, stats)
+}
+
+fn emit_pen_up(buf: &mut String, line_no: &mut usize, pen: &PenSettings, comment: &str) {
+    match pen.mechanism {
+        PenMechanism::ServoPwm => {
+            let _ = writeln!(buf, "{} ; {}", pen.pen_up_cmd.trim(), comment);
+            *line_no += 1;
+        }
+        PenMechanism::ZAxis => {
+            let _ = writeln!(buf, "G0 Z{:.2} ; {}", pen.z_up_mm, comment);
+            *line_no += 1;
+        }
+        PenMechanism::CombinedServoAndZ => {
+            let _ = writeln!(buf, "G0 Z{:.2} ; {} (Z)", pen.z_up_mm, comment);
+            *line_no += 1;
+            let _ = writeln!(buf, "{} ; {} (Servo)", pen.pen_up_cmd.trim(), comment);
+            *line_no += 1;
+        }
+    }
+    if pen.dwell_sec > 0.001 {
+        let _ = writeln!(buf, "G4 P{:.2} ; Pen dwell", pen.dwell_sec);
+        *line_no += 1;
+    }
+}
+
+fn emit_pen_down(buf: &mut String, line_no: &mut usize, pen: &PenSettings) {
+    match pen.mechanism {
+        PenMechanism::ServoPwm => {
+            let _ = writeln!(buf, "{} ; Pen DOWN (Servo)", pen.pen_down_cmd.trim());
+            *line_no += 1;
+        }
+        PenMechanism::ZAxis => {
+            let _ = writeln!(
+                buf,
+                "G1 Z{:.2} F{} ; Pen DOWN (Z)",
+                pen.z_down_mm, pen.z_feed_rate
+            );
+            *line_no += 1;
+        }
+        PenMechanism::CombinedServoAndZ => {
+            let _ = writeln!(buf, "{} ; Pen DOWN (Servo)", pen.pen_down_cmd.trim());
+            *line_no += 1;
+            let _ = writeln!(
+                buf,
+                "G1 Z{:.2} F{} ; Pen DOWN (Z)",
+                pen.z_down_mm, pen.z_feed_rate
+            );
+            *line_no += 1;
+        }
+    }
+    if pen.dwell_sec > 0.001 {
+        let _ = writeln!(buf, "G4 P{:.2} ; Pen dwell", pen.dwell_sec);
+        *line_no += 1;
+    }
+}
+
+pub fn compute_polyline_stats(
+    polylines: &[Polyline],
+    pen: &PenSettings,
+    bed: &BedSettings,
+) -> PlotStats {
+    let mut stats = PlotStats {
+        in_bounds: true,
+        ..Default::default()
+    };
+
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut cursor = Point2::new(0.0, 0.0);
+    let mut total_dwell = 0.0;
+
+    for poly in polylines {
+        if poly.len() < 2 {
+            continue;
+        }
+        stats.path_count += 1;
+        let start = poly[0];
+        stats.travel_distance_mm += cursor.dist(start);
+        total_dwell += pen.dwell_sec * 2.0;
+
+        for pt in poly {
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+
+        for w in poly.windows(2) {
+            stats.draw_distance_mm += w[0].dist(w[1]);
+            stats.draw_segments += 1;
+        }
+        stats.travel_segments += 1;
+        cursor = *poly.last().unwrap();
+    }
+
+    if stats.path_count > 0 {
+        if pen.return_home_at_end {
+            stats.travel_distance_mm += cursor.dist(Point2::new(0.0, 0.0));
+        }
+        stats.bounds_min = Some(Point2::new(min_x, min_y));
+        stats.bounds_max = Some(Point2::new(max_x, max_y));
+        stats.in_bounds =
+            min_x >= 0.0 && max_x <= bed.width_mm && min_y >= 0.0 && max_y <= bed.height_mm;
+    }
+
+    let draw_speed = (pen.feed_rate as f64 / 60.0).max(1.0);
+    let travel_speed = (pen.travel_rate as f64 / 60.0).max(1.0);
+    stats.estimated_seconds =
+        stats.draw_distance_mm / draw_speed + stats.travel_distance_mm / travel_speed + total_dwell;
+
+    stats
+}
+
+/// Parse user-edited or external G-code back into toolpath segments & stats.
+pub fn parse_gcode(
+    gcode: &str,
+    pen: &PenSettings,
+    bed: &BedSettings,
+) -> (Vec<ToolpathSegment>, PlotStats) {
+    let mut segments = Vec::new();
+    let mut cursor = Point2::new(0.0, 0.0);
+    let mut cur_z = pen.z_up_mm;
+    let mut modal_g: u32 = 0; // 0 = rapid, 1 = linear draw
+    let mut absolute = true;
+    let mut unit_scale = 1.0; // G21 mm = 1.0, G20 inch = 25.4
+    let mut servo_down = false;
+    let mut pen_down_s_threshold = extract_s_value(&pen.pen_down_cmd).unwrap_or(10.0) * 0.5;
+    if pen_down_s_threshold <= 0.0 {
+        pen_down_s_threshold = 1.0;
+    }
+    let z_mid = (pen.z_up_mm + pen.z_down_mm) * 0.5;
+
+    let mut cur_feed = pen.feed_rate as f64;
+    let mut stats = PlotStats {
+        in_bounds: true,
+        ..Default::default()
+    };
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut in_path = false;
+    let mut total_dwell = 0.0;
+
+    for (line_idx, raw_line) in gcode.lines().enumerate() {
+        let line = strip_gcode_comments(raw_line).trim().to_uppercase();
+        if line.is_empty() {
+            continue;
+        }
+
+        let mut x_val: Option<f64> = None;
+        let mut y_val: Option<f64> = None;
+        let mut z_val: Option<f64> = None;
+        let mut s_val: Option<f64> = None;
+        let mut p_val: Option<f64> = None;
+        let mut is_dwell = false;
+
+        for token in tokenize_gcode(&line) {
+            let (letter, val) = token;
+            match letter {
+                'G' => {
+                    let g = val.round() as i32;
+                    match g {
+                        0 => modal_g = 0,
+                        1 | 2 | 3 => modal_g = 1,
+                        4 => is_dwell = true,
+                        20 => unit_scale = 25.4,
+                        21 => unit_scale = 1.0,
+                        90 => absolute = true,
+                        91 => absolute = false,
+                        _ => {}
+                    }
+                }
+                'M' => {
+                    let m = val.round() as i32;
+                    if m == 5 {
+                        servo_down = false;
+                    } else if m == 3 || m == 4 {
+                        // S value checked below
+                        servo_down = true;
+                    }
+                }
+                'X' => x_val = Some(val * unit_scale),
+                'Y' => y_val = Some(val * unit_scale),
+                'Z' => z_val = Some(val * unit_scale),
+                'F' => {
+                    if val > 0.0 {
+                        cur_feed = val * unit_scale;
+                    }
+                }
+                'S' => s_val = Some(val),
+                'P' => p_val = Some(val),
+                _ => {}
+            }
+        }
+
+        if let Some(s) = s_val {
+            servo_down = s >= pen_down_s_threshold;
+        }
+        if is_dwell {
+            if let Some(p) = p_val {
+                total_dwell += p;
+            }
+            continue;
+        }
+        if let Some(z) = z_val {
+            cur_z = if absolute { z } else { cur_z + z };
+        }
+
+        if x_val.is_some() || y_val.is_some() {
+            let nx = match x_val {
+                Some(x) => {
+                    if absolute {
+                        x
+                    } else {
+                        cursor.x + x
+                    }
+                }
+                None => cursor.x,
+            };
+            let ny = match y_val {
+                Some(y) => {
+                    if absolute {
+                        y
+                    } else {
+                        cursor.y + y
+                    }
+                }
+                None => cursor.y,
+            };
+            let target = Point2::new(nx, ny);
+            let dist = cursor.dist(target);
+
+            let pen_is_down = match pen.mechanism {
+                PenMechanism::ServoPwm => modal_g == 1 && servo_down,
+                PenMechanism::ZAxis => modal_g == 1 && cur_z <= z_mid,
+                PenMechanism::CombinedServoAndZ => {
+                    modal_g == 1 && (servo_down || cur_z <= z_mid)
+                }
+            };
+
+            if dist > 1e-4 {
+                segments.push(ToolpathSegment {
+                    from: cursor,
+                    to: target,
+                    is_draw: pen_is_down,
+                    gcode_line: line_idx,
+                });
+
+                if pen_is_down {
+                    if !in_path {
+                        stats.path_count += 1;
+                        in_path = true;
+                    }
+                    stats.draw_segments += 1;
+                    stats.draw_distance_mm += dist;
+                    stats.estimated_seconds += dist / (cur_feed / 60.0).max(1.0);
+
+                    for pt in [cursor, target] {
+                        min_x = min_x.min(pt.x);
+                        min_y = min_y.min(pt.y);
+                        max_x = max_x.max(pt.x);
+                        max_y = max_y.max(pt.y);
+                    }
+                } else {
+                    in_path = false;
+                    stats.travel_segments += 1;
+                    stats.travel_distance_mm += dist;
+                    stats.estimated_seconds += dist / (pen.travel_rate as f64 / 60.0).max(1.0);
+                }
+            }
+            cursor = target;
+        }
+    }
+
+    stats.estimated_seconds += total_dwell;
+    if min_x.is_finite() {
+        stats.bounds_min = Some(Point2::new(min_x, min_y));
+        stats.bounds_max = Some(Point2::new(max_x, max_y));
+        stats.in_bounds =
+            min_x >= 0.0 && max_x <= bed.width_mm && min_y >= 0.0 && max_y <= bed.height_mm;
+    }
+
+    (segments, stats)
+}
+
+/// Generate a dry-run bounding box framing sequence (Pen UP) like LaserGRBL's Frame button.
+pub fn generate_frame_commands(stats: &PlotStats, pen: &PenSettings) -> Option<Vec<String>> {
+    let (bmin, bmax) = (stats.bounds_min?, stats.bounds_max?);
+    let mut cmds = vec!["G21".into(), "G90".into()];
+
+    match pen.mechanism {
+        PenMechanism::ServoPwm => cmds.push(pen.pen_up_cmd.trim().to_string()),
+        PenMechanism::ZAxis => cmds.push(format!("G0 Z{:.2}", pen.z_up_mm)),
+        PenMechanism::CombinedServoAndZ => {
+            cmds.push(format!("G0 Z{:.2}", pen.z_up_mm));
+            cmds.push(pen.pen_up_cmd.trim().to_string());
+        }
+    }
+
+    let f = pen.travel_rate;
+    cmds.push(format!("G0 X{:.2} Y{:.2} F{f}", bmin.x, bmin.y));
+    cmds.push(format!("G1 X{:.2} Y{:.2} F{f}", bmax.x, bmin.y));
+    cmds.push(format!("G1 X{:.2} Y{:.2} F{f}", bmax.x, bmax.y));
+    cmds.push(format!("G1 X{:.2} Y{:.2} F{f}", bmin.x, bmax.y));
+    cmds.push(format!("G1 X{:.2} Y{:.2} F{f}", bmin.x, bmin.y));
+    Some(cmds)
+}
+
+pub fn strip_gcode_comments(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut in_paren = false;
+    for ch in line.chars() {
+        match ch {
+            ';' if !in_paren => break,
+            '(' => in_paren = true,
+            ')' => in_paren = false,
+            _ if !in_paren => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn tokenize_gcode(line: &str) -> Vec<(char, f64)> {
+    let mut tokens = Vec::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_ascii_alphabetic() {
+            let start = i + 1;
+            let mut end = start;
+            while end < bytes.len() {
+                let nc = bytes[end] as char;
+                if nc.is_ascii_digit() || nc == '.' || nc == '-' || nc == '+' {
+                    end += 1;
+                } else {
+                    break;
+                }
+            }
+            if end > start {
+                if let Ok(val) = line[start..end].parse::<f64>() {
+                    tokens.push((c, val));
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+    tokens
+}
+
+fn extract_s_value(cmd: &str) -> Option<f64> {
+    let upper = cmd.to_uppercase();
+    for (ch, val) in tokenize_gcode(&upper) {
+        if ch == 'S' {
+            return Some(val);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generate_and_reparse_gcode_roundtrip() {
+        let polys = vec![vec![
+            Point2::new(10.0, 10.0),
+            Point2::new(50.0, 10.0),
+            Point2::new(50.0, 50.0),
+            Point2::new(10.0, 50.0),
+            Point2::new(10.0, 10.0),
+        ]];
+        let pen = PenSettings::default();
+        let bed = BedSettings::default();
+
+        let (gcode, gen_segs, gen_stats) = generate_gcode(&polys, &pen, &bed);
+        assert!(gcode.contains("G21"));
+        assert!(gcode.contains("G1 X50.00 Y10.00"));
+        assert!(gen_stats.in_bounds);
+        assert_eq!(gen_stats.path_count, 1);
+
+        let (parsed_segs, parsed_stats) = parse_gcode(&gcode, &pen, &bed);
+        assert_eq!(parsed_stats.path_count, 1);
+        assert!((parsed_stats.draw_distance_mm - 160.0).abs() < 0.2);
+        assert_eq!(
+            parsed_segs.iter().filter(|s| s.is_draw).count(),
+            gen_segs.iter().filter(|s| s.is_draw).count()
+        );
+    }
+
+    #[test]
+    fn path_optimizer_reduces_travel() {
+        let p_far = vec![Point2::new(200.0, 200.0), Point2::new(210.0, 200.0)];
+        let p_near = vec![Point2::new(5.0, 5.0), Point2::new(10.0, 5.0)];
+        let ordered = optimize_polyline_order(vec![p_far, p_near]);
+        assert_eq!(ordered[0][0], Point2::new(5.0, 5.0));
+    }
+}

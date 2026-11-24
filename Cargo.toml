@@ -1,0 +1,18 @@
+[package]
+name = "pen-plotter-g-code-editor"
+version = "0.1.0"
+edition = "2021"
+description = "High-performance Rust GRBL Pen Plotter G-Code Editor & PNG/JPEG-to-Vector converter with a LaserGRBL-inspired UI"
+
+[dependencies]
+eframe = "0.31"
+egui = "0.31"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+rfd = "0.15"
+serialport = "4.7"
+usvg = "0.45"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
