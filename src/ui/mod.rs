@@ -1,4 +1,5 @@
 pub mod canvas;
+pub mod icons;
 pub mod left_panel;
 
 use std::fs;
@@ -19,6 +20,7 @@ use crate::types::{
     VectorDocument,
 };
 use crate::ui::canvas::BedCanvasState;
+use crate::ui::icons::{icon_button, icon_button_colored, icon_tab, paint_icon, Icon};
 use crate::ui::left_panel::{draw_left_panel, LeftTab};
 use crate::vectorizer::{vectorize_image, LoadedRasterImage, VectorizeSettings};
 
@@ -262,7 +264,7 @@ impl PlotterApp {
                 .unwrap_or("plotter_job")
         );
         if let Some(path) = rfd::FileDialog::new()
-            .set_title("Save Pen Plotter G-Code")
+            .set_title("Save Ink Code G-Code")
             .set_file_name(&default_name)
             .add_filter("G-Code", &["gcode", "nc"])
             .save_file()
@@ -536,7 +538,10 @@ impl eframe::App for PlotterApp {
                         }
                     });
 
-                if ui.button("↻").on_hover_text("Scan Serial Ports").clicked() {
+                if icon_button(ui, Icon::Refresh, "")
+                    .on_hover_text("Scan Serial Ports")
+                    .clicked()
+                {
                     self.available_ports = GrblController::list_ports();
                     if !self.available_ports.contains(&self.selected_port) {
                         self.selected_port = self.available_ports.first().cloned().unwrap_or_default();
@@ -553,21 +558,28 @@ impl eframe::App for PlotterApp {
                     });
 
                 if grbl_state.connected {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("🔌 Disconnect").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(185, 55, 50)),
-                        )
-                        .clicked()
+                    if icon_button_colored(
+                        ui,
+                        Icon::Plug,
+                        "Disconnect",
+                        Some(Color32::from_rgb(185, 55, 50)),
+                        Some(Color32::WHITE),
+                    )
+                    .clicked()
                     {
                         self.grbl.disconnect();
                     }
                 } else if ui
-                    .add_enabled(
-                        !self.selected_port.is_empty(),
-                        egui::Button::new(RichText::new("🔌 Connect").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(35, 145, 85)),
-                    )
+                    .add_enabled_ui(!self.selected_port.is_empty(), |ui| {
+                        icon_button_colored(
+                            ui,
+                            Icon::Plug,
+                            "Connect",
+                            Some(Color32::from_rgb(35, 145, 85)),
+                            Some(Color32::WHITE),
+                        )
+                    })
+                    .inner
                     .clicked()
                 {
                     self.grbl.connect(self.selected_port.clone(), self.baud_rate);
@@ -576,16 +588,16 @@ impl eframe::App for PlotterApp {
                 ui.separator();
 
                 // File workflow buttons: PNG/JPEG -> Vector -> G-Code
-                if ui.button("🖼 Open PNG/JPG").clicked() {
+                if icon_button(ui, Icon::Image, "Open PNG/JPG").clicked() {
                     self.open_raster_image(ctx);
                 }
-                if ui.button("✒ Open SVG").clicked() {
+                if icon_button(ui, Icon::PenNib, "Open SVG").clicked() {
                     self.open_svg_dialog();
                 }
-                if ui.button("💾 Export SVG").clicked() {
+                if icon_button(ui, Icon::Save, "Export SVG").clicked() {
                     self.export_svg_dialog();
                 }
-                if ui.button("💾 Save G-Code").clicked() {
+                if icon_button(ui, Icon::Save, "Save G-Code").clicked() {
                     self.save_gcode_dialog();
                 }
 
@@ -595,32 +607,37 @@ impl eframe::App for PlotterApp {
                 let can_start =
                     grbl_state.connected && !grbl_state.streaming && !self.gcode_text.trim().is_empty() && self.stats.in_bounds;
                 if ui
-                    .add_enabled(
-                        can_start,
-                        egui::Button::new(RichText::new("▶ Plot").strong().color(Color32::WHITE))
-                            .fill(Color32::from_rgb(38, 155, 92)),
-                    )
-                    .on_hover_text("Stream G-Code to GRBL Pen Plotter")
+                    .add_enabled_ui(can_start, |ui| {
+                        icon_button_colored(
+                            ui,
+                            Icon::Play,
+                            "Plot",
+                            Some(Color32::from_rgb(38, 155, 92)),
+                            Some(Color32::WHITE),
+                        )
+                    })
+                    .inner
+                    .on_hover_text("Stream G-Code to GRBL Plotter")
                     .clicked()
                 {
                     self.grbl.start_stream(&self.gcode_text);
                 }
 
                 if grbl_state.paused {
-                    if ui
-                        .add(
-                            egui::Button::new(RichText::new("▶ Resume").color(Color32::WHITE))
-                                .fill(Color32::from_rgb(41, 128, 185)),
-                        )
-                        .clicked()
+                    if icon_button_colored(
+                        ui,
+                        Icon::Play,
+                        "Resume",
+                        Some(Color32::from_rgb(41, 128, 185)),
+                        Some(Color32::WHITE),
+                    )
+                    .clicked()
                     {
                         self.grbl.cycle_resume();
                     }
                 } else if ui
-                    .add_enabled(
-                        grbl_state.connected,
-                        egui::Button::new("⏸ Hold"),
-                    )
+                    .add_enabled_ui(grbl_state.connected, |ui| icon_button(ui, Icon::Pause, "Hold"))
+                    .inner
                     .on_hover_text("GRBL Feed Hold (!)")
                     .clicked()
                 {
@@ -628,11 +645,16 @@ impl eframe::App for PlotterApp {
                 }
 
                 if ui
-                    .add_enabled(
-                        grbl_state.connected,
-                        egui::Button::new(RichText::new("■ Stop").color(Color32::WHITE))
-                            .fill(Color32::from_rgb(175, 52, 48)),
-                    )
+                    .add_enabled_ui(grbl_state.connected, |ui| {
+                        icon_button_colored(
+                            ui,
+                            Icon::Stop,
+                            "Stop",
+                            Some(Color32::from_rgb(175, 52, 48)),
+                            Some(Color32::WHITE),
+                        )
+                    })
+                    .inner
                     .on_hover_text("Abort job & Soft Reset GRBL")
                     .clicked()
                 {
@@ -640,7 +662,10 @@ impl eframe::App for PlotterApp {
                 }
 
                 if ui
-                    .add_enabled(grbl_state.connected && !self.segments.is_empty(), egui::Button::new("▢ Frame"))
+                    .add_enabled_ui(grbl_state.connected && !self.segments.is_empty(), |ui| {
+                        icon_button(ui, Icon::Frame, "Frame")
+                    })
+                    .inner
                     .on_hover_text("Trace bounding box with Pen UP")
                     .clicked()
                 {
@@ -676,14 +701,18 @@ impl eframe::App for PlotterApp {
 
                 if !self.segments.is_empty() {
                     if self.stats.in_bounds {
+                        let (irec, _) = ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        paint_icon(ui, irec, Icon::Check, Color32::from_rgb(46, 204, 113));
                         ui.label(
-                            RichText::new("✓ IN BOUNDS")
+                            RichText::new("IN BOUNDS")
                                 .strong()
                                 .color(Color32::from_rgb(46, 204, 113)),
                         );
                     } else {
+                        let (irec, _) = ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        paint_icon(ui, irec, Icon::Warning, Color32::from_rgb(231, 76, 60));
                         ui.label(
-                            RichText::new("⚠ OUT OF BOUNDS")
+                            RichText::new("OUT OF BOUNDS")
                                 .strong()
                                 .color(Color32::from_rgb(231, 76, 60)),
                         );
@@ -800,21 +829,31 @@ impl eframe::App for PlotterApp {
         // ============================================================
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.selectable_value(
+                icon_tab(
+                    ui,
                     &mut self.center_tab,
                     CenterTab::Visualizer,
-                    "🎯 Bed & Toolpath Visualizer",
+                    Icon::Target,
+                    "Bed & Toolpath Visualizer",
                 );
                 let gcode_label = if self.gcode_dirty {
-                    "📝 G-Code Editor *"
+                    "G-Code Editor *"
                 } else {
-                    "📝 G-Code Editor"
+                    "G-Code Editor"
                 };
-                ui.selectable_value(&mut self.center_tab, CenterTab::GcodeEditor, gcode_label);
-                ui.selectable_value(
+                icon_tab(
+                    ui,
+                    &mut self.center_tab,
+                    CenterTab::GcodeEditor,
+                    Icon::Code,
+                    gcode_label,
+                );
+                icon_tab(
+                    ui,
                     &mut self.center_tab,
                     CenterTab::VectorSvg,
-                    "✒ Vector (SVG)",
+                    Icon::PenNib,
+                    "Vector (SVG)",
                 );
             });
             ui.separator();
@@ -848,27 +887,27 @@ impl eframe::App for PlotterApp {
                         ui.label(RichText::new(format!("{line_count} lines")).monospace());
                         ui.separator();
                         if ui
-                            .add_enabled(
-                                !self.gcode_text.trim().is_empty(),
-                                egui::Button::new(RichText::new("✓ Apply G-Code to Preview").strong()),
-                            )
+                            .add_enabled_ui(!self.gcode_text.trim().is_empty(), |ui| {
+                                icon_button(ui, Icon::Check, "Apply G-Code to Preview")
+                            })
+                            .inner
                             .clicked()
                         {
                             self.apply_edited_gcode();
                         }
                         if ui
-                            .add_enabled(
-                                !self.vector_doc.is_empty(),
-                                egui::Button::new("↻ Regenerate from Vector"),
-                            )
+                            .add_enabled_ui(!self.vector_doc.is_empty(), |ui| {
+                                icon_button(ui, Icon::Refresh, "Regenerate from Vector")
+                            })
+                            .inner
                             .clicked()
                         {
                             self.rebuild_gcode_from_vector(false);
                         }
-                        if ui.button("💾 Save .gcode").clicked() {
+                        if icon_button(ui, Icon::Save, "Save .gcode").clicked() {
                             self.save_gcode_dialog();
                         }
-                        if ui.button("📋 Copy").clicked() {
+                        if icon_button(ui, Icon::Copy, "Copy").clicked() {
                             ui.ctx().copy_text(self.gcode_text.clone());
                             self.set_toast("Copied G-Code to clipboard.", false);
                         }
@@ -904,16 +943,19 @@ impl eframe::App for PlotterApp {
                         ));
                         ui.separator();
                         if ui
-                            .add_enabled(!self.vector_doc.is_empty(), egui::Button::new("💾 Export .svg"))
+                            .add_enabled_ui(!self.vector_doc.is_empty(), |ui| {
+                                icon_button(ui, Icon::Save, "Export .svg")
+                            })
+                            .inner
                             .clicked()
                         {
                             self.export_svg_dialog();
                         }
                         if ui
-                            .add_enabled(
-                                !self.vector_doc.is_empty(),
-                                egui::Button::new("⚙ Convert Vector → G-Code"),
-                            )
+                            .add_enabled_ui(!self.vector_doc.is_empty(), |ui| {
+                                icon_button(ui, Icon::Gear, "Convert Vector → G-Code")
+                            })
+                            .inner
                             .clicked()
                         {
                             self.rebuild_gcode_from_vector(false);

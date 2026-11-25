@@ -44,6 +44,29 @@ impl VectorizeMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DetailPreset {
+    Low,
+    Medium,
+    High,
+}
+
+impl DetailPreset {
+    pub const ALL: [DetailPreset; 3] = [
+        DetailPreset::Low,
+        DetailPreset::Medium,
+        DetailPreset::High,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            DetailPreset::Low => "Low (Fast)",
+            DetailPreset::Medium => "Medium",
+            DetailPreset::High => "High (Fine)",
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct VectorizeSettings {
     pub mode: VectorizeMode,
@@ -69,6 +92,58 @@ pub struct VectorizeSettings {
     pub fill_outlines: bool,
     /// Maximum working image dimension (px) for ultra-fast vectorization
     pub max_working_dim: u32,
+}
+
+impl VectorizeSettings {
+    pub fn apply_preset(&mut self, preset: DetailPreset) {
+        match preset {
+            DetailPreset::Low => {
+                self.blur_radius = 2;
+                self.simplify_epsilon = 2.5;
+                self.smooth_passes = 1;
+                self.min_path_length_px = 12.0;
+                self.hatch_spacing_px = 9.0;
+            }
+            DetailPreset::Medium => {
+                self.blur_radius = 1;
+                self.simplify_epsilon = 1.0;
+                self.smooth_passes = 1;
+                self.min_path_length_px = 4.0;
+                self.hatch_spacing_px = 5.0;
+            }
+            DetailPreset::High => {
+                self.blur_radius = 0;
+                self.simplify_epsilon = 0.35;
+                self.smooth_passes = 2;
+                self.min_path_length_px = 1.5;
+                self.hatch_spacing_px = 3.0;
+            }
+        }
+    }
+
+    pub fn matching_preset(&self) -> Option<DetailPreset> {
+        if self.blur_radius == 2
+            && (self.simplify_epsilon - 2.5).abs() < 0.01
+            && self.smooth_passes == 1
+            && (self.min_path_length_px - 12.0).abs() < 0.01
+        {
+            Some(DetailPreset::Low)
+        } else if self.blur_radius == 1
+            && (self.simplify_epsilon - 1.0).abs() < 0.01
+            && self.smooth_passes == 1
+            && (self.min_path_length_px - 4.0).abs() < 0.01
+        {
+            Some(DetailPreset::Medium)
+        } else if self.blur_radius == 0
+            && (self.simplify_epsilon - 0.35).abs() < 0.01
+            && self.smooth_passes == 2
+            && (self.min_path_length_px - 1.5).abs() < 0.01
+        {
+            Some(DetailPreset::High)
+        } else {
+            None
+        }
+    }
 }
 
 impl Default for VectorizeSettings {

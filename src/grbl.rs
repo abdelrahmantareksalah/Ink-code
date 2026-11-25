@@ -81,7 +81,7 @@ impl Default for GrblSharedState {
             stream_total: 0,
             logs: vec![ConsoleEntry {
                 direction: LogDirection::Info,
-                message: "Pen Plotter G-Code Editor ready. Select COM port & Connect, or open PNG/JPEG/SVG/G-Code.".into(),
+                message: "Ink Code ready. Select COM port & Connect, or open PNG/JPEG/SVG/G-Code.".into(),
             }],
         }
     }

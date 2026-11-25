@@ -188,7 +188,7 @@ pub fn generate_gcode(
     push_line(
         &mut out,
         &mut line_no,
-        &format!("; --- Pen Plotter G-Code Editor (GRBL) ---"),
+        &format!("; --- Ink Code (GRBL) ---"),
     );
     push_line(
         &mut out,

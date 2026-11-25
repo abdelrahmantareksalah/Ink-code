@@ -1,4 +1,4 @@
-# Pen Plotter G-Code Editor
+# Ink Code
 
 A high-performance **Rust** desktop application for GRBL-based pen plotters featuring a **LaserGRBL-inspired UI**, built-in **PNG / JPEG → Vector (SVG) → G-Code** pipeline, interactive bed layout canvas, editable G-code workspace, and direct GRBL serial streaming.
 

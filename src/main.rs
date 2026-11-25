@@ -7,17 +7,41 @@ mod vectorizer;
 
 use eframe::egui;
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let candidates = [
+        std::path::PathBuf::from("assets/icon.png"),
+        std::path::PathBuf::from("icon.png"),
+    ];
+    for path in candidates {
+        if let Ok(img) = image::open(&path) {
+            let rgba = img.into_rgba8();
+            let (width, height) = rgba.dimensions();
+            return Some(egui::IconData {
+                rgba: rgba.into_raw(),
+                width,
+                height,
+            });
+        }
+    }
+    None
+}
+
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("Ink Code")
+        .with_inner_size([1360.0, 860.0])
+        .with_min_inner_size([960.0, 620.0]);
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Pen Plotter G-Code Editor (GRBL)")
-            .with_inner_size([1360.0, 860.0])
-            .with_min_inner_size([960.0, 620.0]),
+        viewport,
         ..Default::default()
     };
 
     eframe::run_native(
-        "Pen Plotter G-Code Editor",
+        "Ink Code",
         options,
         Box::new(|cc| {
             configure_lasergrbl_dark_theme(&cc.egui_ctx);

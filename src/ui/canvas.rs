@@ -5,6 +5,7 @@ use egui::{
 use crate::types::{
     BedSettings, PlotStats, Point2, ToolpathSegment, TransformSettings,
 };
+use crate::ui::icons::{icon_button, Icon};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragMode {
@@ -486,9 +487,14 @@ impl BedCanvasState {
         // Bottom Simulation Scrubber Bar
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let play_label = if self.sim_playing { "⏸ Pause" } else { "▶ Simulate" };
+            let (play_icon, play_label) = if self.sim_playing {
+                (Icon::Pause, "Pause")
+            } else {
+                (Icon::Play, "Simulate")
+            };
             if ui
-                .add_enabled(!segments.is_empty(), egui::Button::new(play_label))
+                .add_enabled_ui(!segments.is_empty(), |ui| icon_button(ui, play_icon, play_label))
+                .inner
                 .clicked()
             {
                 if self.sim_progress >= 0.999 {

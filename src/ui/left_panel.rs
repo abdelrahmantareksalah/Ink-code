@@ -5,7 +5,8 @@ use crate::types::{
     BedSettings, PaperPreset, PenMechanism, PenSettings, TransformSettings, VectorDocument,
     VectorQuality,
 };
-use crate::vectorizer::{LoadedRasterImage, VectorizeMode, VectorizeSettings};
+use crate::ui::icons::{icon_button, icon_button_sized, icon_tab, tip_icon, Icon};
+use crate::vectorizer::{DetailPreset, LoadedRasterImage, VectorizeMode, VectorizeSettings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftTab {
@@ -53,9 +54,9 @@ pub fn draw_left_panel(
 
     // LaserGRBL-style Tab Selector Header
     ui.horizontal(|ui| {
-        ui.selectable_value(active_tab, LeftTab::GrblControl, "🎛 GRBL Control");
-        ui.selectable_value(active_tab, LeftTab::ImageToVector, "🖼 Image → Vector");
-        ui.selectable_value(active_tab, LeftTab::PlotterLayout, "⚙ Plotter & Layout");
+        icon_tab(ui, active_tab, LeftTab::GrblControl, Icon::Sliders, "GRBL Control");
+        icon_tab(ui, active_tab, LeftTab::ImageToVector, Icon::Image, "Image → Vector");
+        icon_tab(ui, active_tab, LeftTab::PlotterLayout, Icon::Gear, "Plotter & Layout");
     });
     ui.separator();
 
@@ -225,39 +226,38 @@ fn draw_grbl_control_tab(
                     };
 
                     ui.horizontal(|ui| {
-                        if ui.add_sized(btn, egui::Button::new("↖")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowUpLeft, "").clicked() {
                             jog(-s, s);
                         }
-                        if ui.add_sized(btn, egui::Button::new("↑ Y+")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowUp, "Y+").clicked() {
                             jog(0.0, s);
                         }
-                        if ui.add_sized(btn, egui::Button::new("↗")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowUpRight, "").clicked() {
                             jog(s, s);
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.add_sized(btn, egui::Button::new("← X-")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowLeft, "X-").clicked() {
                             jog(-s, 0.0);
                         }
-                        if ui
-                            .add_sized(btn, egui::Button::new("⌂"))
+                        if icon_button_sized(ui, btn, Icon::Home, "")
                             .on_hover_text("Go to Origin (G0 X0 Y0)")
                             .clicked()
                         {
                             grbl.send_line("G90 G0 X0 Y0");
                         }
-                        if ui.add_sized(btn, egui::Button::new("X+ →")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowRight, "X+").clicked() {
                             jog(s, 0.0);
                         }
                     });
                     ui.horizontal(|ui| {
-                        if ui.add_sized(btn, egui::Button::new("↙")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowDownLeft, "").clicked() {
                             jog(-s, -s);
                         }
-                        if ui.add_sized(btn, egui::Button::new("↓ Y-")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowDown, "Y-").clicked() {
                             jog(0.0, -s);
                         }
-                        if ui.add_sized(btn, egui::Button::new("↘")).clicked() {
+                        if icon_button_sized(ui, btn, Icon::ArrowDownRight, "").clicked() {
                             jog(s, -s);
                         }
                     });
@@ -268,14 +268,13 @@ fn draw_grbl_control_tab(
                 // Pen Actuator Controls (Pen Plotter replacement for Laser Focus/Fire!)
                 ui.vertical(|ui| {
                     let pbtn = Vec2::new(ui.available_width().max(115.0), 32.0);
-                    if ui.add_sized(pbtn, egui::Button::new("⬆ Pen UP")).clicked() {
+                    if icon_button_sized(ui, pbtn, Icon::ArrowUp, "Pen UP").clicked() {
                         actions.send_pen_up = true;
                     }
-                    if ui.add_sized(pbtn, egui::Button::new("⬇ Pen DOWN")).clicked() {
+                    if icon_button_sized(ui, pbtn, Icon::ArrowDown, "Pen DOWN").clicked() {
                         actions.send_pen_down = true;
                     }
-                    if ui
-                        .add_sized(pbtn, egui::Button::new("✒ Pen Tap Test"))
+                    if icon_button_sized(ui, pbtn, Icon::PenNib, "Pen Tap Test")
                         .on_hover_text("Lower pen briefly then lift")
                         .clicked()
                     {
@@ -286,17 +285,24 @@ fn draw_grbl_control_tab(
 
             ui.add_space(6.0);
 
-            // Step Size & Jog Speed Sliders (LaserGRBL style)
+            // Step Size & Jog Speed Controls
             ui.horizontal(|ui| {
                 ui.label("Step:");
                 for &step in &[0.1, 1.0, 5.0, 10.0, 50.0] {
                     ui.selectable_value(jog_step_mm, step, format!("{step}"));
                 }
                 ui.label("mm");
+                tip_icon(ui, "Distance in millimeters moved per jog pad button click.");
             });
             ui.horizontal(|ui| {
                 ui.label("Jog Speed:");
-                ui.add(egui::Slider::new(jog_feed, 100..=6000).suffix(" mm/min"));
+                ui.add(
+                    egui::DragValue::new(jog_feed)
+                        .range(100..=6000)
+                        .speed(25.0)
+                        .suffix(" mm/min"),
+                );
+                tip_icon(ui, "Feed rate (mm/min) used when manually jogging X/Y axes. Click to type or drag.");
             });
         });
 
@@ -304,36 +310,31 @@ fn draw_grbl_control_tab(
 
     // 4. Custom Quick-Action Strip (LaserGRBL bottom-left button strip)
     ui.horizontal_wrapped(|ui| {
-        if ui
-            .button("⌂ Home ($H)")
+        if icon_button(ui, Icon::Home, "Home ($H)")
             .on_hover_text("Run GRBL Homing Cycle")
             .clicked()
         {
             grbl.send_line("$H");
         }
-        if ui
-            .button("🔓 Unlock ($X)")
+        if icon_button(ui, Icon::Unlock, "Unlock ($X)")
             .on_hover_text("Clear GRBL Alarm Lock")
             .clicked()
         {
             grbl.send_line("$X");
         }
-        if ui
-            .button("⌖ Zero XY")
+        if icon_button(ui, Icon::Target, "Zero XY")
             .on_hover_text("Set current position as Work Origin (G92 X0 Y0)")
             .clicked()
         {
             grbl.send_line("G92 X0 Y0");
         }
-        if ui
-            .button("▢ Frame")
+        if icon_button(ui, Icon::Frame, "Frame")
             .on_hover_text("Trace job bounding box with Pen UP")
             .clicked()
         {
             actions.send_frame = true;
         }
-        if ui
-            .button("⚡ Reset")
+        if icon_button(ui, Icon::Bolt, "Reset")
             .on_hover_text("GRBL Soft Reset (Ctrl-X)")
             .clicked()
         {
@@ -359,13 +360,10 @@ fn draw_image_to_vector_tab(
         .show(ui, |ui| {
             // File load buttons
             ui.horizontal(|ui| {
-                if ui
-                    .button(RichText::new("📂 Open PNG / JPEG").strong())
-                    .clicked()
-                {
+                if icon_button(ui, Icon::FolderOpen, "Open PNG / JPEG").clicked() {
                     actions.open_image_dialog = true;
                 }
-                if ui.button("📂 Open SVG").clicked() {
+                if icon_button(ui, Icon::FolderOpen, "Open SVG").clicked() {
                     actions.open_svg_dialog = true;
                 }
             });
@@ -414,7 +412,13 @@ fn draw_image_to_vector_tab(
 
             // Vectorization Mode
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("1. Conversion Mode").strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("1. Conversion Mode").strong());
+                    tip_icon(
+                        ui,
+                        "Algorithm used to trace the image into pen-plotter strokes (outlines, edges, single-line centerline, or hatching).",
+                    );
+                });
                 egui::ComboBox::from_id_salt("vec_mode_combo")
                     .selected_text(settings.mode.label())
                     .width(ui.available_width() - 8.0)
@@ -437,9 +441,27 @@ fn draw_image_to_vector_tab(
 
             ui.add_space(4.0);
 
-            // Image Pre-Processing (like LaserGRBL Brightness/Contrast/Threshold)
+            // Image Pre-Processing & Quality Presets
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("2. Image Conditioning").strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("2. Detail Preset & Threshold").strong());
+                    tip_icon(
+                        ui,
+                        "Quickly pick Low (fast & clean), Medium (balanced), or High (fine detail) settings, or fine-tune in Advanced Settings.",
+                    );
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label("Quality:");
+                    let active_preset = settings.matching_preset();
+                    for preset in DetailPreset::ALL {
+                        let selected = active_preset == Some(preset);
+                        if ui.selectable_label(selected, preset.label()).clicked() {
+                            settings.apply_preset(preset);
+                            changed = true;
+                        }
+                    }
+                });
 
                 ui.horizontal(|ui| {
                     changed |= ui
@@ -452,64 +474,151 @@ fn draw_image_to_vector_tab(
                     {
                         actions.auto_otsu = true;
                     }
+                    tip_icon(
+                        ui,
+                        "Brightness cutoff (1–254) separating black (drawn) from white (background). Higher values include lighter grays.",
+                    );
                 });
-
-                changed |= ui
-                    .add(egui::Slider::new(&mut settings.brightness, -100..=100).text("Brightness"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut settings.contrast, 0.2..=3.0).text("Contrast"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut settings.blur_radius, 0..=4).text("Denoise Blur"))
-                    .changed();
-                changed |= ui.checkbox(&mut settings.invert, "Invert Dark / Light").changed();
             });
 
             ui.add_space(4.0);
 
-            // Vector Path Tuning
+            // Advanced Settings (collapsed by default)
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("3. Vector Path Refinement").strong());
+                egui::CollapsingHeader::new(RichText::new("Advanced Settings").strong())
+                    .id_salt("img_vec_advanced_settings")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Image Conditioning").small().strong());
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut settings.brightness, -100..=100)
+                                        .text("Brightness"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Shifts overall image brightness (-100 to +100) before thresholding.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut settings.contrast, 0.2..=3.0)
+                                        .text("Contrast"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Stretches or compresses tonal contrast (0.2–3.0) to sharpen separation between dark and light areas.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut settings.blur_radius, 0..=4)
+                                        .text("Denoise Blur"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Blur radius (0–4 px) applied before tracing to remove speckles and grain.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            changed |=
+                                ui.checkbox(&mut settings.invert, "Invert Dark / Light").changed();
+                            tip_icon(
+                                ui,
+                                "Swaps dark and light pixels so bright areas are traced instead of dark areas.",
+                            );
+                        });
 
-                let is_hatch = matches!(
-                    settings.mode,
-                    VectorizeMode::HorizontalHatch | VectorizeMode::CrossHatchShading
-                );
+                        ui.separator();
+                        ui.label(RichText::new("Vector Path Refinement").small().strong());
 
-                if !is_hatch {
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut settings.simplify_epsilon, 0.0..=6.0)
-                                .text("Simplify (RDP)"),
-                        )
-                        .changed();
-                    changed |= ui
-                        .add(egui::Slider::new(&mut settings.smooth_passes, 0..=3).text("Smooth"))
-                        .changed();
-                }
+                        let is_hatch = matches!(
+                            settings.mode,
+                            VectorizeMode::HorizontalHatch | VectorizeMode::CrossHatchShading
+                        );
 
-                if settings.mode == VectorizeMode::OutlineContours {
-                    changed |= ui
-                        .checkbox(&mut settings.fill_outlines, "Add Solid Hatch Fill")
-                        .changed();
-                }
+                        if !is_hatch {
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut settings.simplify_epsilon,
+                                            0.0..=6.0,
+                                        )
+                                        .text("Simplify (RDP)"),
+                                    )
+                                    .changed();
+                                tip_icon(
+                                    ui,
+                                    "Ramer-Douglas-Peucker tolerance (px). Higher values reduce point count at the cost of fine detail.",
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut settings.smooth_passes, 0..=3)
+                                            .text("Smooth"),
+                                    )
+                                    .changed();
+                                tip_icon(
+                                    ui,
+                                    "Chaikin corner-smoothing passes (0–3) applied to traced polylines.",
+                                );
+                            });
+                        }
 
-                if is_hatch || settings.fill_outlines {
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut settings.hatch_spacing_px, 2.0..=24.0)
-                                .text("Line Spacing (px)"),
-                        )
-                        .changed();
-                }
+                        if settings.mode == VectorizeMode::OutlineContours {
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .checkbox(&mut settings.fill_outlines, "Add Solid Hatch Fill")
+                                    .changed();
+                                tip_icon(
+                                    ui,
+                                    "Fills closed outline contours with parallel hatch lines.",
+                                );
+                            });
+                        }
 
-                changed |= ui
-                    .add(
-                        egui::Slider::new(&mut settings.min_path_length_px, 0.0..=40.0)
-                            .text("Min Path Len (px)"),
-                    )
-                    .changed();
+                        if is_hatch || settings.fill_outlines {
+                            ui.horizontal(|ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut settings.hatch_spacing_px,
+                                            2.0..=24.0,
+                                        )
+                                        .text("Line Spacing (px)"),
+                                    )
+                                    .changed();
+                                tip_icon(
+                                    ui,
+                                    "Pixel spacing between adjacent hatch lines. Smaller values produce denser shading.",
+                                );
+                            });
+                        }
+
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(
+                                        &mut settings.min_path_length_px,
+                                        0.0..=40.0,
+                                    )
+                                    .text("Min Path Len (px)"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Discards tiny isolated paths shorter than this length (px) to reduce pen-up/down chatter.",
+                            );
+                        });
+                    });
             });
 
             if changed && raster_img.is_some() {
@@ -535,19 +644,19 @@ fn draw_image_to_vector_tab(
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui
-                            .add_enabled(
-                                !vector_doc.is_empty(),
-                                egui::Button::new("💾 Export Vector (.svg)"),
-                            )
+                            .add_enabled_ui(!vector_doc.is_empty(), |ui| {
+                                icon_button(ui, Icon::Save, "Export Vector (.svg)")
+                            })
+                            .inner
                             .clicked()
                         {
                             actions.export_svg_dialog = true;
                         }
                         if ui
-                            .add_enabled(
-                                !vector_doc.is_empty(),
-                                egui::Button::new(RichText::new("⚙ Update G-Code").strong()),
-                            )
+                            .add_enabled_ui(!vector_doc.is_empty(), |ui| {
+                                icon_button(ui, Icon::Gear, "Update G-Code")
+                            })
+                            .inner
                             .clicked()
                         {
                             actions.rebuild_gcode_now = true;
@@ -570,9 +679,9 @@ fn draw_plotter_layout_tab(
         .id_salt("plotter_layout_scroll")
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            // 1. Machine Bed & Grid
+            // 1. Machine Bed & Placement (Essentials)
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("Machine Bed & Grid (mm)").strong());
+                ui.label(RichText::new("Machine Bed (mm)").strong());
                 ui.horizontal(|ui| {
                     ui.label("Bed W:");
                     dirty |= ui
@@ -590,6 +699,10 @@ fn draw_plotter_layout_tab(
                                 .speed(2.0),
                         )
                         .changed();
+                    tip_icon(
+                        ui,
+                        "Printable X width and Y height of your plotter bed in millimeters. Click to type or drag.",
+                    );
                 });
                 ui.horizontal(|ui| {
                     if ui.small_button("A3 (420×297)").clicked() {
@@ -611,22 +724,19 @@ fn draw_plotter_layout_tab(
                         dirty = true;
                     }
                 });
-                ui.horizontal(|ui| {
-                    ui.checkbox(&mut bed.snap_to_grid, "Snap to Grid");
-                    ui.label("Grid:");
-                    ui.add(
-                        egui::DragValue::new(&mut bed.grid_size_mm)
-                            .range(1.0..=100.0)
-                            .suffix(" mm"),
-                    );
-                });
             });
 
             ui.add_space(4.0);
 
-            // 2. Placement, Sizing & Rotation
+            // 2. Placement & Sizing
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("Placement & Sizing").strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Placement & Sizing").strong());
+                    tip_icon(
+                        ui,
+                        "Choose a standard paper preset (A3–A6), 1:1 scale, or custom dimensions.",
+                    );
+                });
 
                 egui::ComboBox::from_id_salt("paper_preset_combo")
                     .selected_text(transform.paper_preset.label())
@@ -658,6 +768,10 @@ fn draw_plotter_layout_tab(
                     if ui.small_button("Center").clicked() {
                         actions.center_on_bed = true;
                     }
+                    tip_icon(
+                        ui,
+                        "X and Y coordinates (mm) of the design center on the bed. Click to type or drag.",
+                    );
                 });
 
                 ui.horizontal(|ui| {
@@ -687,47 +801,24 @@ fn draw_plotter_layout_tab(
                         transform.paper_preset = PaperPreset::CustomFree;
                         dirty = true;
                     }
-                });
-
-                ui.horizontal(|ui| {
-                    dirty |= ui
-                        .checkbox(&mut transform.keep_aspect_ratio, "Lock Aspect")
-                        .changed();
-                    ui.label("Margin:");
-                    dirty |= ui
-                        .add(
-                            egui::DragValue::new(&mut transform.margin_mm)
-                                .range(0.0..=100.0)
-                                .suffix(" mm"),
-                        )
-                        .changed();
-                });
-
-                ui.horizontal(|ui| {
-                    dirty |= ui
-                        .add(
-                            egui::Slider::new(&mut transform.rotation_deg, 0.0..=360.0)
-                                .text("Rotate")
-                                .suffix("°"),
-                        )
-                        .changed();
-                    if ui.small_button("+90°").clicked() {
-                        transform.rotation_deg = (transform.rotation_deg + 90.0) % 360.0;
-                        dirty = true;
-                    }
-                });
-
-                ui.horizontal(|ui| {
-                    dirty |= ui.checkbox(&mut transform.mirror_h, "Flip H").changed();
-                    dirty |= ui.checkbox(&mut transform.mirror_v, "Flip V").changed();
+                    tip_icon(
+                        ui,
+                        "Target bounding box width and height (mm) on the bed. Click to type or drag.",
+                    );
                 });
             });
 
             ui.add_space(4.0);
 
-            // 3. Pen Plotter Mechanism & Speeds
+            // 3. Pen Actuator (Essentials)
             egui::Frame::group(ui.style()).show(ui, |ui| {
-                ui.label(RichText::new("Pen Actuator & GRBL G-Code").strong());
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Pen Actuator & Speed").strong());
+                    tip_icon(
+                        ui,
+                        "Selects how your plotter lifts the pen: Servo PWM (M3 S...), Z-Axis stepper (G0/G1 Z), or both.",
+                    );
+                });
 
                 egui::ComboBox::from_id_salt("pen_mech_combo")
                     .selected_text(pen.mechanism.label())
@@ -750,12 +841,16 @@ fn draw_plotter_layout_tab(
                     ui.horizontal(|ui| {
                         ui.label("Pen UP:");
                         dirty |= ui
-                            .add(TextEdit::singleline(&mut pen.pen_up_cmd).desired_width(82.0))
+                            .add(TextEdit::singleline(&mut pen.pen_up_cmd).desired_width(72.0))
                             .changed();
                         ui.label("DOWN:");
                         dirty |= ui
-                            .add(TextEdit::singleline(&mut pen.pen_down_cmd).desired_width(82.0))
+                            .add(TextEdit::singleline(&mut pen.pen_down_cmd).desired_width(72.0))
                             .changed();
+                        tip_icon(
+                            ui,
+                            "GRBL commands sent to raise and lower the pen (e.g. M3 S0 and M3 S90).",
+                        );
                     });
                 }
 
@@ -764,69 +859,220 @@ fn draw_plotter_layout_tab(
                     PenMechanism::ZAxis | PenMechanism::CombinedServoAndZ
                 ) {
                     ui.horizontal(|ui| {
-                        ui.label("Z Up:");
                         dirty |= ui
-                            .add(egui::DragValue::new(&mut pen.z_up_mm).speed(0.5).suffix(" mm"))
+                            .add(
+                                egui::Slider::new(&mut pen.z_up_mm, -50.0..=50.0)
+                                    .text("Z Up")
+                                    .suffix(" mm"),
+                            )
                             .changed();
-                        ui.label("Z Down:");
+                        tip_icon(ui, "Z-axis height (mm) when the pen is lifted for travel.");
+                    });
+                    ui.horizontal(|ui| {
                         dirty |= ui
-                            .add(egui::DragValue::new(&mut pen.z_down_mm).speed(0.5).suffix(" mm"))
+                            .add(
+                                egui::Slider::new(&mut pen.z_down_mm, -50.0..=50.0)
+                                    .text("Z Down")
+                                    .suffix(" mm"),
+                            )
                             .changed();
+                        tip_icon(ui, "Z-axis height (mm) when the pen is lowered onto the paper.");
                     });
                 }
 
-                dirty |= ui
-                    .add(
-                        egui::Slider::new(&mut pen.dwell_sec, 0.0..=1.5)
-                            .text("Pen Dwell")
-                            .suffix(" s"),
-                    )
-                    .changed();
-                dirty |= ui
-                    .add(
-                        egui::Slider::new(&mut pen.feed_rate, 100..=10000)
-                            .text("Draw Feed")
-                            .suffix(" mm/m"),
-                    )
-                    .changed();
-                dirty |= ui
-                    .add(
-                        egui::Slider::new(&mut pen.travel_rate, 200..=12000)
-                            .text("Travel Feed")
-                            .suffix(" mm/m"),
-                    )
-                    .changed();
-                dirty |= ui
-                    .add(
-                        egui::Slider::new(&mut pen.pen_tip_mm, 0.1..=5.0)
-                            .text("Pen Tip")
-                            .suffix(" mm"),
-                    )
-                    .changed();
-
                 ui.horizontal(|ui| {
-                    ui.label("SVG Quality:");
-                    egui::ComboBox::from_id_salt("svg_qual_combo")
-                        .selected_text(pen.quality.label())
-                        .show_ui(ui, |ui| {
-                            for q in VectorQuality::ALL {
-                                ui.selectable_value(&mut pen.quality, q, q.label());
-                            }
-                        });
+                    ui.label("Draw Feed:");
+                    dirty |= ui
+                        .add(
+                            egui::DragValue::new(&mut pen.feed_rate)
+                                .range(100..=10000)
+                                .speed(25.0)
+                                .suffix(" mm/m"),
+                        )
+                        .changed();
+                    tip_icon(
+                        ui,
+                        "Speed (mm/min) while the pen is down and drawing. Click to type or drag.",
+                    );
                 });
+            });
 
-                dirty |= ui
-                    .checkbox(&mut pen.optimize_paths, "Optimize Path Order (Min Travel)")
-                    .changed();
-                dirty |= ui
-                    .checkbox(&mut pen.fill_shapes, "Hatch-Fill Closed Shapes")
-                    .changed();
-                dirty |= ui
-                    .checkbox(&mut pen.return_home_at_end, "Return to Origin (X0 Y0) at End")
-                    .changed();
-                dirty |= ui
-                    .checkbox(&mut pen.disable_motors_at_end, "Disable Steppers (M84) at End")
-                    .changed();
+            ui.add_space(4.0);
+
+            // 4. Advanced Settings (Collapsed by default)
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("Advanced Settings").strong())
+                    .id_salt("plotter_advanced_settings")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(RichText::new("Grid & Layout").small().strong());
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut bed.snap_to_grid, "Snap to Grid");
+                            tip_icon(
+                                ui,
+                                "Snaps design dragging on the bed canvas to the nearest grid increment.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut bed.grid_size_mm, 1.0..=100.0)
+                                    .text("Grid")
+                                    .suffix(" mm"),
+                            );
+                            tip_icon(
+                                ui,
+                                "Spacing in millimeters between grid lines and snap increments.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .checkbox(&mut transform.keep_aspect_ratio, "Lock Aspect")
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Preserves original width-to-height proportions when resizing.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(&mut transform.margin_mm, 0.0..=100.0)
+                                        .text("Margin")
+                                        .suffix(" mm"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Inner padding (mm) reserved inside paper presets.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(&mut transform.rotation_deg, 0.0..=360.0)
+                                        .text("Rotate")
+                                        .suffix("°"),
+                                )
+                                .changed();
+                            if ui.small_button("+90°").clicked() {
+                                transform.rotation_deg = (transform.rotation_deg + 90.0) % 360.0;
+                                dirty = true;
+                            }
+                            tip_icon(
+                                ui,
+                                "Rotates the design around its center in degrees (0–360°).",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui.checkbox(&mut transform.mirror_h, "Flip H").changed();
+                            dirty |= ui.checkbox(&mut transform.mirror_v, "Flip V").changed();
+                            tip_icon(
+                                ui,
+                                "Mirrors the design horizontally (X) or vertically (Y).",
+                            );
+                        });
+
+                        ui.separator();
+                        ui.label(RichText::new("G-Code & Timing").small().strong());
+
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(&mut pen.dwell_sec, 0.0..=1.5)
+                                        .text("Pen Dwell")
+                                        .suffix(" s"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Pause duration (seconds) after pen up/down so the actuator settles before moving.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Travel Feed:");
+                            dirty |= ui
+                                .add(
+                                    egui::DragValue::new(&mut pen.travel_rate)
+                                        .range(200..=12000)
+                                        .speed(25.0)
+                                        .suffix(" mm/m"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Speed (mm/min) for rapid travel moves when the pen is up. Click to type or drag.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .add(
+                                    egui::Slider::new(&mut pen.pen_tip_mm, 0.1..=5.0)
+                                        .text("Pen Tip")
+                                        .suffix(" mm"),
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Physical pen tip width (mm) used for preview stroke thickness and hatch spacing.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("SVG Quality:");
+                            egui::ComboBox::from_id_salt("svg_qual_combo")
+                                .selected_text(pen.quality.label())
+                                .show_ui(ui, |ui| {
+                                    for q in VectorQuality::ALL {
+                                        ui.selectable_value(&mut pen.quality, q, q.label());
+                                    }
+                                });
+                            tip_icon(
+                                ui,
+                                "Curve subdivision accuracy when importing SVG Bezier paths.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .checkbox(&mut pen.optimize_paths, "Optimize Path Order (Min Travel)")
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Reorders and reverses strokes using nearest-neighbor sorting to minimize pen-up travel.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .checkbox(&mut pen.fill_shapes, "Hatch-Fill Closed Shapes")
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Automatically fills closed vector shapes with parallel hatch lines in G-Code.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .checkbox(
+                                    &mut pen.return_home_at_end,
+                                    "Return to Origin (X0 Y0) at End",
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Moves the pen back to X0 Y0 after finishing the plot.",
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            dirty |= ui
+                                .checkbox(
+                                    &mut pen.disable_motors_at_end,
+                                    "Disable Steppers (M84) at End",
+                                )
+                                .changed();
+                            tip_icon(
+                                ui,
+                                "Sends M84 at job end to power off stepper motors.",
+                            );
+                        });
+                    });
             });
         });
 
