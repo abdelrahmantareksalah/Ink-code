@@ -1068,15 +1068,20 @@ mod tests {
 
     #[test]
     fn vectorize_simple_square_produces_paths() {
+        // Draw a thick hollow square frame (stroke width 8px) which exercises outlines,
+        // edges, centerline skeletons, and both hatch modes cleanly.
         let mut rgba = ImageBuffer::from_pixel(100, 100, Rgba([255, 255, 255, 255]));
-        for y in 25..75 {
-            for x in 25..75 {
-                rgba.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+        for y in 20..80 {
+            for x in 20..80 {
+                let on_border = x < 28 || x >= 72 || y < 28 || y >= 72;
+                if on_border {
+                    rgba.put_pixel(x, y, Rgba([0, 0, 0, 255]));
+                }
             }
         }
         let loaded = LoadedRasterImage::from_dynamic_image(
             DynamicImage::ImageRgba8(rgba),
-            "test_square.png".into(),
+            "test_frame.png".into(),
             200,
         );
 

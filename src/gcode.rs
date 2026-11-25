@@ -122,7 +122,7 @@ pub fn transform_vector_to_bed(
 /// Greedy Nearest-Neighbor path ordering with polyline reversal to minimize pen-up travel.
 pub fn optimize_polyline_order(mut polylines: Vec<Polyline>) -> Vec<Polyline> {
     polylines.retain(|p| p.len() >= 2);
-    if polylines.len() <= 2 {
+    if polylines.is_empty() {
         return polylines;
     }
 

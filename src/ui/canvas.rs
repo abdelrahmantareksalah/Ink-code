@@ -294,8 +294,8 @@ impl BedCanvasState {
         // Grid & Ruler Ticks
         if self.show_grid && bed.grid_size_mm >= 1.0 {
             let step = bed.grid_size_mm;
-            let minor_stroke = Stroke::new(1.0, Color32::from_rgb(42, 54, 68));
-            let major_stroke = Stroke::new(1.0, Color32::from_rgb(58, 76, 96));
+            let minor_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 54, 68));
+            let major_stroke = Stroke::new(1.0_f32, Color32::from_rgb(58, 76, 96));
             let label_color = Color32::from_rgb(130, 148, 168);
 
             let mut x = 0.0;
@@ -355,7 +355,7 @@ impl BedCanvasState {
             painter.rect_stroke(
                 p_rect,
                 0.0,
-                Stroke::new(1.5, Color32::from_rgba_unmultiplied(230, 235, 245, 110)),
+                Stroke::new(1.5_f32, Color32::from_rgba_unmultiplied(230, 235, 245, 110)),
                 egui::StrokeKind::Outside,
             );
             painter.text(
@@ -369,9 +369,9 @@ impl BedCanvasState {
 
         // Bed Border (red when out of bounds, crisp steel-blue otherwise)
         let bed_border = if !stats.in_bounds && !segments.is_empty() {
-            Stroke::new(2.5, Color32::from_rgb(231, 76, 60))
+            Stroke::new(2.5_f32, Color32::from_rgb(231, 76, 60))
         } else {
-            Stroke::new(2.0, Color32::from_rgb(80, 115, 150))
+            Stroke::new(2.0_f32, Color32::from_rgb(80, 115, 150))
         };
         painter.rect_stroke(bed_rect, 2.0, bed_border, egui::StrokeKind::Outside);
 
@@ -379,8 +379,8 @@ impl BedCanvasState {
         let o = mm_to_screen(Point2::new(0.0, 0.0));
         let ox = mm_to_screen(Point2::new(22.0, 0.0));
         let oy = mm_to_screen(Point2::new(0.0, 22.0));
-        painter.line_segment([o, ox], Stroke::new(2.2, Color32::from_rgb(231, 76, 60)));
-        painter.line_segment([o, oy], Stroke::new(2.2, Color32::from_rgb(46, 204, 113)));
+        painter.line_segment([o, ox], Stroke::new(2.2_f32, Color32::from_rgb(231, 76, 60)));
+        painter.line_segment([o, oy], Stroke::new(2.2_f32, Color32::from_rgb(46, 204, 113)));
         painter.circle_filled(o, 3.5, Color32::from_rgb(241, 196, 15));
 
         // Toolpath Rendering (supports simulation scrubber!)
@@ -396,8 +396,8 @@ impl BedCanvasState {
             Color32::from_rgb(56, 217, 169) // Vivid plotter ink cyan-green
         };
         let travel_color = Color32::from_rgba_unmultiplied(245, 159, 60, 95);
-        let draw_stroke = Stroke::new(1.6, draw_color);
-        let travel_stroke = Stroke::new(1.0, travel_color);
+        let draw_stroke = Stroke::new(1.6_f32, draw_color);
+        let travel_stroke = Stroke::new(1.0_f32, travel_color);
 
         let mut sim_head: Option<(Pos2, bool)> = None;
 
@@ -421,7 +421,7 @@ impl BedCanvasState {
                     Color32::from_rgb(243, 156, 18)
                 };
                 painter.circle_filled(head_pos, 5.5, col);
-                painter.circle_stroke(head_pos, 9.0, Stroke::new(1.5, col));
+                painter.circle_stroke(head_pos, 9.0, Stroke::new(1.5_f32, col));
             }
         }
 
@@ -429,14 +429,14 @@ impl BedCanvasState {
         if let Some(mpos) = live_machine_pos {
             let mp = mm_to_screen(Point2::new(mpos[0], mpos[1]));
             let c = Color32::from_rgb(255, 80, 120);
-            painter.circle_stroke(mp, 8.0, Stroke::new(2.0, c));
+            painter.circle_stroke(mp, 8.0, Stroke::new(2.0_f32, c));
             painter.line_segment(
                 [Pos2::new(mp.x - 12.0, mp.y), Pos2::new(mp.x + 12.0, mp.y)],
-                Stroke::new(1.5, c),
+                Stroke::new(1.5_f32, c),
             );
             painter.line_segment(
                 [Pos2::new(mp.x, mp.y - 12.0), Pos2::new(mp.x, mp.y + 12.0)],
-                Stroke::new(1.5, c),
+                Stroke::new(1.5_f32, c),
             );
         }
 
@@ -446,27 +446,27 @@ impl BedCanvasState {
             painter.rect_stroke(
                 bbox_rect,
                 0.0,
-                Stroke::new(1.2, Color32::from_rgba_unmultiplied(241, 196, 15, 190)),
+                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(241, 196, 15, 190)),
                 egui::StrokeKind::Outside,
             );
 
             for &h in &corner_handles {
                 let hr = Rect::from_center_size(h, Vec2::splat(9.0));
                 painter.rect_filled(hr, 1.5, Color32::from_rgb(230, 126, 34));
-                painter.rect_stroke(hr, 1.5, Stroke::new(1.0, Color32::WHITE), egui::StrokeKind::Outside);
+                painter.rect_stroke(hr, 1.5, Stroke::new(1.0_f32, Color32::WHITE), egui::StrokeKind::Outside);
             }
 
             let top_mid = Pos2::new((corner_handles[0].x + corner_handles[1].x) * 0.5, corner_handles[0].y);
             painter.line_segment(
                 [top_mid, rot_handle],
-                Stroke::new(1.5, Color32::from_rgb(241, 196, 15)),
+                Stroke::new(1.5_f32, Color32::from_rgb(241, 196, 15)),
             );
             painter.circle_filled(rot_handle, 6.0, Color32::from_rgb(52, 152, 219));
-            painter.circle_stroke(rot_handle, 6.0, Stroke::new(1.2, Color32::WHITE));
+            painter.circle_stroke(rot_handle, 6.0, Stroke::new(1.2_f32, Color32::WHITE));
 
             // Center anchor reticle
             let ac = mm_to_screen(Point2::new(transform.anchor_x, transform.anchor_y));
-            let anchor_stroke = Stroke::new(1.4, Color32::from_rgba_unmultiplied(241, 196, 15, 200));
+            let anchor_stroke = Stroke::new(1.4_f32, Color32::from_rgba_unmultiplied(241, 196, 15, 200));
             painter.line_segment([Pos2::new(ac.x - 8.0, ac.y), Pos2::new(ac.x + 8.0, ac.y)], anchor_stroke);
             painter.line_segment([Pos2::new(ac.x, ac.y - 8.0), Pos2::new(ac.x, ac.y + 8.0)], anchor_stroke);
             painter.circle_stroke(ac, 4.5, anchor_stroke);

@@ -181,6 +181,7 @@ impl GrblController {
         let _ = self.tx.send(WorkerCommand::StartStream(clean_lines));
     }
 
+    #[allow(dead_code)]
     pub fn abort_stream(&self) {
         let _ = self.tx.send(WorkerCommand::AbortStream);
     }
