@@ -7,6 +7,67 @@ use usvg::tiny_skia_path::PathSegment;
 use crate::types::{Point2, Polyline, VectorDocument, VectorQuality};
 use crate::vectorizer::{generate_polygon_hatch, rdp_simplify};
 
+/// Parse an SVG string using `usvg`, optionally loading system fonts for `<text>` elements.
+pub fn parse_svg_str(
+    svg_xml: &str,
+    name: &str,
+    quality: VectorQuality,
+    pen_tip_mm: f64,
+    load_system_fonts: bool,
+) -> Result<VectorDocument, String> {
+    let mut opt = usvg::Options::default();
+    if load_system_fonts {
+        opt.fontdb_mut().load_system_fonts();
+    }
+    let tree = usvg::Tree::from_str(svg_xml, &opt).map_err(|e| format!("Invalid SVG: {e}"))?;
+    let mut raw_paths: Vec<Polyline> = Vec::new();
+    let mut path_count = 0usize;
+    count_paths(tree.root(), &mut path_count);
+    let samples = match quality {
+        VectorQuality::High => 18,
+        VectorQuality::Medium => 10,
+        VectorQuality::Low => 5,
+        VectorQuality::Auto => {
+            if path_count > 500 {
+                5
+            } else if path_count > 120 {
+                10
+            } else {
+                16
+            }
+        }
+    };
+    collect_group_paths(tree.root(), samples, &mut raw_paths);
+    let epsilon = (pen_tip_mm * 0.15).max(0.03);
+    let mut simplified: Vec<Polyline> = raw_paths
+        .into_iter()
+        .filter(|p| p.len() >= 2)
+        .map(|p| rdp_simplify(&p, epsilon))
+        .filter(|p| p.len() >= 2)
+        .collect();
+
+    let (src_w, src_h) = if let Some((bmin, bmax)) = bounds_of(&simplified) {
+        for poly in &mut simplified {
+            for pt in poly {
+                pt.x -= bmin.x;
+                pt.y -= bmin.y;
+            }
+        }
+        ((bmax.x - bmin.x).max(1.0), (bmax.y - bmin.y).max(1.0))
+    } else {
+        let size = tree.size();
+        (size.width() as f64, size.height() as f64)
+    };
+
+    Ok(VectorDocument {
+        polylines: simplified,
+        source_width: src_w,
+        source_height: src_h,
+        source_name: name.to_string(),
+        y_down: true,
+    })
+}
+
 /// Load an SVG file using `usvg` (supporting paths, rects, circles, transforms, groups, etc.).
 pub fn load_svg_file(
     path: &Path,
@@ -90,6 +151,7 @@ fn count_paths(group: &usvg::Group, count: &mut usize) {
     for node in group.children() {
         match node {
             usvg::Node::Group(g) => count_paths(g, count),
+            usvg::Node::Text(t) => count_paths(t.flattened(), count),
             usvg::Node::Path(_) => *count += 1,
             _ => {}
         }
@@ -100,6 +162,7 @@ fn collect_group_paths(group: &usvg::Group, samples: usize, out: &mut Vec<Polyli
     for node in group.children() {
         match node {
             usvg::Node::Group(g) => collect_group_paths(g, samples, out),
+            usvg::Node::Text(t) => collect_group_paths(t.flattened(), samples, out),
             usvg::Node::Path(p) => {
                 if !p.is_visible() {
                     continue;

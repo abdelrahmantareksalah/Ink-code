@@ -1,5 +1,8 @@
 mod gcode;
 mod grbl;
+mod music;
+mod persistence;
+mod sketch;
 mod svg_io;
 mod types;
 mod ui;

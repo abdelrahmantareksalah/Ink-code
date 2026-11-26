@@ -2,10 +2,20 @@ use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
 };
 
+use crate::sketch::SketchShape;
 use crate::types::{
     BedSettings, PlotStats, Point2, ToolpathSegment, TransformSettings,
 };
 use crate::ui::icons::{icon_button, Icon};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasTool {
+    Select,
+    Pencil,
+    Text,
+    Shape(SketchShape),
+    Eraser,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DragMode {
@@ -14,6 +24,8 @@ enum DragMode {
     MoveDesign,
     ResizeCorner(usize),
     RotateDesign,
+    FreeDraw,
+    DrawShape(SketchShape),
 }
 
 pub struct BedCanvasState {
@@ -31,6 +43,8 @@ pub struct BedCanvasState {
     drag_mode: DragMode,
     drag_start_mm: Point2,
     drag_orig_anchor: Point2,
+    active_free_stroke: Vec<Point2>,
+    shape_drag_end_mm: Point2,
 }
 
 impl Default for BedCanvasState {
@@ -48,14 +62,30 @@ impl Default for BedCanvasState {
             drag_mode: DragMode::None,
             drag_start_mm: Point2::new(0.0, 0.0),
             drag_orig_anchor: Point2::new(0.0, 0.0),
+            active_free_stroke: Vec::new(),
+            shape_drag_end_mm: Point2::new(0.0, 0.0),
         }
     }
 }
 
+pub struct LayerCanvasInfo {
+    pub name: String,
+    pub bounds_min: Point2,
+    pub bounds_max: Point2,
+    pub anchor: Point2,
+    pub selected: bool,
+    pub visible: bool,
+}
+
 pub struct CanvasInteractionResult {
+    pub selected_layer_index: Option<usize>,
+    pub erase_layer_index: Option<usize>,
+    pub place_text_at_mm: Option<Point2>,
+    pub finished_shape: Option<(SketchShape, Point2, f64, f64)>,
     pub transform_changed: bool,
     pub interaction_finished: bool,
     pub is_interacting: bool,
+    pub finished_free_stroke: Option<Vec<Point2>>,
 }
 
 impl BedCanvasState {
@@ -70,6 +100,7 @@ impl BedCanvasState {
         self.initialized_fit = true;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn draw(
         &mut self,
         ui: &mut Ui,
@@ -77,13 +108,21 @@ impl BedCanvasState {
         transform: &mut TransformSettings,
         segments: &[ToolpathSegment],
         stats: &PlotStats,
+        layers: &[LayerCanvasInfo],
         live_machine_pos: Option<[f64; 3]>,
         can_edit_transform: bool,
+        active_tool: CanvasTool,
+        mut context_menu_fn: impl FnMut(&mut Ui),
     ) -> CanvasInteractionResult {
         let mut result = CanvasInteractionResult {
+            selected_layer_index: None,
+            erase_layer_index: None,
+            place_text_at_mm: None,
+            finished_shape: None,
             transform_changed: false,
             interaction_finished: false,
             is_interacting: false,
+            finished_free_stroke: None,
         };
 
         // Top canvas mini-toolbar (LaserGRBL-style overlay controls)
@@ -167,11 +206,19 @@ impl BedCanvasState {
             }
         }
 
-        // Precompute handle screen positions if we have bounds
+        // Precompute handle screen positions for the selected layer (fallback to combined stats)
         let mut corner_handles: [Pos2; 4] = [Pos2::ZERO; 4];
         let mut rot_handle = Pos2::ZERO;
         let mut has_bounds = false;
-        if let (Some(bmin), Some(bmax)) = (stats.bounds_min, stats.bounds_max) {
+        let selected_bounds = layers
+            .iter()
+            .find(|l| l.selected && l.visible)
+            .map(|l| (l.bounds_min, l.bounds_max))
+            .or_else(|| match (stats.bounds_min, stats.bounds_max) {
+                (Some(a), Some(b)) => Some((a, b)),
+                _ => None,
+            });
+        if let Some((bmin, bmax)) = selected_bounds {
             has_bounds = true;
             corner_handles = [
                 mm_to_screen(Point2::new(bmin.x, bmax.y)), // TL
@@ -183,6 +230,73 @@ impl BedCanvasState {
             rot_handle = Pos2::new(top_mid.x, top_mid.y - 24.0);
         }
 
+        let hit_test_layer = |pt_mm: Point2| -> Option<usize> {
+            // Prefer already-selected layer if overlapping, otherwise topmost visible layer
+            if let Some((idx, _)) = layers.iter().enumerate().find(|(_, l)| {
+                l.visible
+                    && l.selected
+                    && pt_mm.x >= l.bounds_min.x - 2.0
+                    && pt_mm.x <= l.bounds_max.x + 2.0
+                    && pt_mm.y >= l.bounds_min.y - 2.0
+                    && pt_mm.y <= l.bounds_max.y + 2.0
+            }) {
+                return Some(idx);
+            }
+            layers
+                .iter()
+                .enumerate()
+                .rev()
+                .find(|(_, l)| {
+                    l.visible
+                        && pt_mm.x >= l.bounds_min.x - 2.0
+                        && pt_mm.x <= l.bounds_max.x + 2.0
+                        && pt_mm.y >= l.bounds_min.y - 2.0
+                        && pt_mm.y <= l.bounds_max.y + 2.0
+                })
+                .map(|(idx, _)| idx)
+        };
+
+        // Press-down immediately selects a photo (or places text / erases in Sketch mode)
+        let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+        let secondary_pressed = ui.input(|i| i.pointer.secondary_pressed());
+
+        if secondary_pressed && response.hovered() {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let pt_mm = screen_to_mm(pos);
+                if let Some(idx) = hit_test_layer(pt_mm) {
+                    result.selected_layer_index = Some(idx);
+                }
+            }
+        }
+
+        if primary_pressed && response.hovered() {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                let pt_mm = screen_to_mm(pos);
+                match active_tool {
+                    CanvasTool::Select => {
+                        let on_handle = self.show_handles
+                            && has_bounds
+                            && (pos.distance(rot_handle) <= 12.0
+                                || corner_handles.iter().any(|&h| pos.distance(h) <= 10.0));
+                        if !on_handle {
+                            if let Some(idx) = hit_test_layer(pt_mm) {
+                                result.selected_layer_index = Some(idx);
+                            }
+                        }
+                    }
+                    CanvasTool::Text => {
+                        result.place_text_at_mm = Some(pt_mm);
+                    }
+                    CanvasTool::Eraser => {
+                        if let Some(idx) = hit_test_layer(pt_mm) {
+                            result.erase_layer_index = Some(idx);
+                        }
+                    }
+                    CanvasTool::Pencil | CanvasTool::Shape(_) => {}
+                }
+            }
+        }
+
         // Handle drag start / move / end
         let secondary_down = ui.input(|i| i.pointer.secondary_down() || i.pointer.middle_down());
         let primary_down = ui.input(|i| i.pointer.primary_down());
@@ -190,24 +304,61 @@ impl BedCanvasState {
         if response.drag_started() {
             if secondary_down {
                 self.drag_mode = DragMode::Pan;
-            } else if primary_down && can_edit_transform && self.show_handles && has_bounds {
-                if let Some(pos) = response.interact_pointer_pos() {
-                    if pos.distance(rot_handle) <= 12.0 {
-                        self.drag_mode = DragMode::RotateDesign;
-                    } else if let Some((idx, _)) = corner_handles
-                        .iter()
-                        .enumerate()
-                        .find(|(_, &h)| pos.distance(h) <= 10.0)
-                    {
-                        self.drag_mode = DragMode::ResizeCorner(idx);
-                    } else {
-                        self.drag_mode = DragMode::MoveDesign;
-                        self.drag_start_mm = screen_to_mm(pos);
-                        self.drag_orig_anchor = Point2::new(transform.anchor_x, transform.anchor_y);
+            } else if primary_down {
+                match active_tool {
+                    CanvasTool::Pencil => {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            self.drag_mode = DragMode::FreeDraw;
+                            self.active_free_stroke.clear();
+                            self.active_free_stroke.push(screen_to_mm(pos));
+                        }
+                    }
+                    CanvasTool::Shape(shape) => {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            let pt_mm = screen_to_mm(pos);
+                            self.drag_mode = DragMode::DrawShape(shape);
+                            self.drag_start_mm = pt_mm;
+                            self.shape_drag_end_mm = pt_mm;
+                        }
+                    }
+                    CanvasTool::Select if can_edit_transform => {
+                        if let Some(pos) = response.interact_pointer_pos() {
+                            if self.show_handles && has_bounds && pos.distance(rot_handle) <= 12.0 {
+                                self.drag_mode = DragMode::RotateDesign;
+                            } else if self.show_handles
+                                && has_bounds
+                                && corner_handles.iter().any(|&h| pos.distance(h) <= 10.0)
+                            {
+                                let idx = corner_handles
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, &h)| pos.distance(h) <= 10.0)
+                                    .map(|(i, _)| i)
+                                    .unwrap_or(0);
+                                self.drag_mode = DragMode::ResizeCorner(idx);
+                            } else {
+                                let pt_mm = screen_to_mm(pos);
+                                if let Some(hit_idx) = hit_test_layer(pt_mm) {
+                                    let is_already_selected =
+                                        layers.get(hit_idx).is_some_and(|l| l.selected);
+                                    if !is_already_selected {
+                                        result.selected_layer_index = Some(hit_idx);
+                                    }
+                                    self.drag_mode = DragMode::MoveDesign;
+                                    self.drag_start_mm = pt_mm;
+                                    self.drag_orig_anchor = layers[hit_idx].anchor;
+                                } else {
+                                    self.drag_mode = DragMode::Pan;
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if matches!(active_tool, CanvasTool::Select) {
+                            self.drag_mode = DragMode::Pan;
+                        }
                     }
                 }
-            } else if primary_down {
-                self.drag_mode = DragMode::Pan;
             }
         }
 
@@ -258,16 +409,59 @@ impl BedCanvasState {
                         result.is_interacting = true;
                     }
                 }
+                DragMode::FreeDraw => {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        let cur_mm = screen_to_mm(pos);
+                        let push = self
+                            .active_free_stroke
+                            .last()
+                            .is_none_or(|prev| prev.dist(cur_mm) >= 0.6);
+                        if push {
+                            self.active_free_stroke.push(cur_mm);
+                        }
+                    }
+                }
+                DragMode::DrawShape(_) => {
+                    if let Some(pos) = response.interact_pointer_pos() {
+                        self.shape_drag_end_mm = screen_to_mm(pos);
+                    }
+                }
                 DragMode::None => {}
             }
         }
 
         if response.drag_stopped() {
-            if !matches!(self.drag_mode, DragMode::None | DragMode::Pan) {
-                result.interaction_finished = true;
+            match self.drag_mode {
+                DragMode::FreeDraw => {
+                    if self.active_free_stroke.len() >= 2 {
+                        result.finished_free_stroke =
+                            Some(std::mem::take(&mut self.active_free_stroke));
+                    } else {
+                        self.active_free_stroke.clear();
+                    }
+                }
+                DragMode::DrawShape(shape) => {
+                    let w = (self.shape_drag_end_mm.x - self.drag_start_mm.x).abs();
+                    let h = (self.shape_drag_end_mm.y - self.drag_start_mm.y).abs();
+                    if w >= 2.0 || h >= 2.0 {
+                        let center = Point2::new(
+                            (self.drag_start_mm.x + self.shape_drag_end_mm.x) * 0.5,
+                            (self.drag_start_mm.y + self.shape_drag_end_mm.y) * 0.5,
+                        );
+                        result.finished_shape = Some((shape, center, w.max(5.0), h.max(5.0)));
+                    }
+                }
+                DragMode::None | DragMode::Pan => {}
+                _ => {
+                    result.interaction_finished = true;
+                }
             }
             self.drag_mode = DragMode::None;
         }
+
+        response.context_menu(|ui| {
+            context_menu_fn(ui);
+        });
 
         // Advance simulation playback if playing
         if self.sim_playing && !segments.is_empty() {
@@ -413,6 +607,27 @@ impl BedCanvasState {
             sim_head = Some((p1, seg.is_draw));
         }
 
+        // Live free-draw preview stroke
+        if self.active_free_stroke.len() >= 2 {
+            let stroke = Stroke::new(2.0_f32, Color32::from_rgb(80, 220, 255));
+            for w in self.active_free_stroke.windows(2) {
+                painter.line_segment([mm_to_screen(w[0]), mm_to_screen(w[1])], stroke);
+            }
+        }
+
+        // Live shape drag preview
+        if matches!(self.drag_mode, DragMode::DrawShape(_)) {
+            let p0 = mm_to_screen(self.drag_start_mm);
+            let p1 = mm_to_screen(self.shape_drag_end_mm);
+            let preview_rect = Rect::from_two_pos(p0, p1);
+            painter.rect_stroke(
+                preview_rect,
+                0.0,
+                Stroke::new(1.8_f32, Color32::from_rgb(80, 220, 255)),
+                egui::StrokeKind::Outside,
+            );
+        }
+
         // Simulated pen head cursor when scrubbing
         if self.sim_progress < 0.999 {
             if let Some((head_pos, pen_down)) = sim_head {
@@ -441,16 +656,44 @@ impl BedCanvasState {
             );
         }
 
+        // Individual border around each visible picture (they can intersect)
+        for layer in layers {
+            if !layer.visible {
+                continue;
+            }
+            let l_tl = mm_to_screen(Point2::new(layer.bounds_min.x, layer.bounds_max.y));
+            let l_br = mm_to_screen(Point2::new(layer.bounds_max.x, layer.bounds_min.y));
+            let l_rect = Rect::from_two_pos(l_tl, l_br);
+            if layer.selected {
+                painter.rect_stroke(
+                    l_rect,
+                    0.0,
+                    Stroke::new(1.6_f32, Color32::from_rgba_unmultiplied(241, 196, 15, 220)),
+                    egui::StrokeKind::Outside,
+                );
+            } else {
+                painter.rect_stroke(
+                    l_rect,
+                    0.0,
+                    Stroke::new(1.1_f32, Color32::from_rgba_unmultiplied(110, 175, 230, 140)),
+                    egui::StrokeKind::Outside,
+                );
+            }
+            painter.text(
+                Pos2::new(l_rect.left() + 3.0, l_rect.top() - 2.0),
+                Align2::LEFT_BOTTOM,
+                &layer.name,
+                FontId::proportional(10.5),
+                if layer.selected {
+                    Color32::from_rgb(241, 196, 15)
+                } else {
+                    Color32::from_rgba_unmultiplied(145, 185, 225, 190)
+                },
+            );
+        }
+
         // Interactive Transform Bounding Box, Resize Handles & Rotation Node
         if can_edit_transform && self.show_handles && has_bounds {
-            let bbox_rect = Rect::from_two_pos(corner_handles[0], corner_handles[2]);
-            painter.rect_stroke(
-                bbox_rect,
-                0.0,
-                Stroke::new(1.2_f32, Color32::from_rgba_unmultiplied(241, 196, 15, 190)),
-                egui::StrokeKind::Outside,
-            );
-
             for &h in &corner_handles {
                 let hr = Rect::from_center_size(h, Vec2::splat(9.0));
                 painter.rect_filled(hr, 1.5, Color32::from_rgb(230, 126, 34));

@@ -58,6 +58,7 @@ pub struct GrblSharedState {
     pub mpos: [f64; 3],
     pub wpos: [f64; 3],
     pub feed_rate: f64,
+    pub limit_pins: String,
     pub streaming: bool,
     pub paused: bool,
     pub stream_sent: usize,
@@ -75,6 +76,7 @@ impl Default for GrblSharedState {
             mpos: [0.0; 3],
             wpos: [0.0; 3],
             feed_rate: 0.0,
+            limit_pins: String::new(),
             streaming: false,
             paused: false,
             stream_sent: 0,
@@ -445,7 +447,18 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
                         || trimmed.to_lowercase().starts_with("alarm")
                     {
                         awaiting_ok = false;
+                        if trimmed.to_lowercase().starts_with("alarm") && streaming {
+                            streaming = false;
+                            paused = false;
+                            stream_queue.clear();
+                            stream_idx = 0;
+                        }
                         if let Ok(mut s) = state.lock() {
+                            if trimmed.to_lowercase().starts_with("alarm") {
+                                s.streaming = false;
+                                s.paused = false;
+                                s.status = MachineStatus::Alarm;
+                            }
                             s.push_log(LogDirection::Error, trimmed.to_string());
                         }
                     } else if let Ok(mut s) = state.lock() {
@@ -483,6 +496,7 @@ fn parse_grbl_status(raw: &str, state: &Arc<Mutex<GrblSharedState>>) {
 
     if let Ok(mut s) = state.lock() {
         s.status = status;
+        s.limit_pins.clear();
         for part in parts {
             if let Some(coords) = part.strip_prefix("MPos:") {
                 if let Some(xyz) = parse_xyz(coords) {
@@ -498,6 +512,8 @@ fn parse_grbl_status(raw: &str, state: &Arc<Mutex<GrblSharedState>>) {
                         s.feed_rate = f;
                     }
                 }
+            } else if let Some(pins) = part.strip_prefix("Pn:") {
+                s.limit_pins = pins.to_string();
             }
         }
     }

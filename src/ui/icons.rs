@@ -31,6 +31,9 @@ pub enum Icon {
     Code,
     Copy,
     Info,
+    Trash,
+    Plus,
+    Layers,
 }
 
 /// Draw a crisp vector icon inside a square `size x size` rect.
@@ -289,6 +292,53 @@ pub fn paint_icon(ui: &Ui, rect: Rect, icon: Icon, color: Color32) {
             p.line_segment(
                 [Pos2::new(c.x, c.y - r * 0.1), Pos2::new(c.x, c.y + r * 0.48)],
                 Stroke::new(1.5_f32, color),
+            );
+        }
+        Icon::Trash => {
+            p.line_segment(
+                [Pos2::new(c.x - r * 0.7, c.y - r * 0.55), Pos2::new(c.x + r * 0.7, c.y - r * 0.55)],
+                stroke,
+            );
+            p.line_segment(
+                [Pos2::new(c.x - r * 0.25, c.y - r * 0.8), Pos2::new(c.x + r * 0.25, c.y - r * 0.8)],
+                thin,
+            );
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - r * 0.52, c.y - r * 0.45),
+                Pos2::new(c.x + r * 0.52, c.y + r * 0.78),
+            );
+            p.rect_stroke(body, 1.0, stroke, StrokeKind::Middle);
+            p.line_segment(
+                [Pos2::new(c.x - r * 0.18, c.y - r * 0.2), Pos2::new(c.x - r * 0.18, c.y + r * 0.5)],
+                thin,
+            );
+            p.line_segment(
+                [Pos2::new(c.x + r * 0.18, c.y - r * 0.2), Pos2::new(c.x + r * 0.18, c.y + r * 0.5)],
+                thin,
+            );
+        }
+        Icon::Plus => {
+            p.line_segment([Pos2::new(c.x - r * 0.75, c.y), Pos2::new(c.x + r * 0.75, c.y)], stroke);
+            p.line_segment([Pos2::new(c.x, c.y - r * 0.75), Pos2::new(c.x, c.y + r * 0.75)], stroke);
+        }
+        Icon::Layers => {
+            let top = [
+                Pos2::new(c.x, c.y - r * 0.8),
+                Pos2::new(c.x + r * 0.8, c.y - r * 0.35),
+                Pos2::new(c.x, c.y + r * 0.1),
+                Pos2::new(c.x - r * 0.8, c.y - r * 0.35),
+                Pos2::new(c.x, c.y - r * 0.8),
+            ];
+            for w in top.windows(2) {
+                p.line_segment([w[0], w[1]], stroke);
+            }
+            p.line_segment(
+                [Pos2::new(c.x - r * 0.8, c.y + r * 0.15), Pos2::new(c.x, c.y + r * 0.6)],
+                thin,
+            );
+            p.line_segment(
+                [Pos2::new(c.x, c.y + r * 0.6), Pos2::new(c.x + r * 0.8, c.y + r * 0.15)],
+                thin,
             );
         }
     }
