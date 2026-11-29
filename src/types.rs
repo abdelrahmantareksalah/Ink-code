@@ -26,6 +26,7 @@ pub struct VectorDocument {
     pub source_width: f64,
     pub source_height: f64,
     /// Optional label describing the source file.
+    #[allow(dead_code)]
     pub source_name: String,
     /// Whether Y is already Y-up (CNC coords) or Y-down (SVG/Image coords).
     pub y_down: bool,
@@ -76,6 +77,7 @@ pub enum PaperPreset {
 }
 
 impl PaperPreset {
+    #[allow(dead_code)]
     pub const ALL: [PaperPreset; 6] = [
         PaperPreset::CustomFree,
         PaperPreset::Original1to1,

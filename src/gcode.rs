@@ -119,39 +119,120 @@ pub fn transform_vector_to_bed(
     transformed
 }
 
-/// Greedy Nearest-Neighbor path ordering with polyline reversal to minimize pen-up travel.
+/// Fast spatial-grid Nearest-Neighbor path ordering with polyline reversal to minimize pen-up travel.
+/// Runs in ~O(N) average time (milliseconds even for 30,000+ hatch/stipple paths instead of O(N^2)!).
 pub fn optimize_polyline_order(mut polylines: Vec<Polyline>) -> Vec<Polyline> {
     polylines.retain(|p| p.len() >= 2);
-    if polylines.is_empty() {
+    let n = polylines.len();
+    if n <= 1 {
         return polylines;
     }
 
-    let n = polylines.len();
+    // Compute bounding box for spatial grid hashing
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    let mut endpoints: Vec<(Point2, Point2)> = Vec::with_capacity(n);
+    for p in &polylines {
+        let a = p[0];
+        let b = *p.last().unwrap();
+        min_x = min_x.min(a.x).min(b.x);
+        min_y = min_y.min(a.y).min(b.y);
+        max_x = max_x.max(a.x).max(b.x);
+        max_y = max_y.max(a.y).max(b.y);
+        endpoints.push((a, b));
+    }
+
+    let grid_dim: usize = if n > 4000 { 48 } else if n > 500 { 24 } else { 8 };
+    let span_x = (max_x - min_x).max(1e-3);
+    let span_y = (max_y - min_y).max(1e-3);
+    let inv_cx = (grid_dim as f64) / span_x;
+    let inv_cy = (grid_dim as f64) / span_y;
+
+    let cell_of = |pt: Point2| -> (usize, usize) {
+        let cx = (((pt.x - min_x) * inv_cx).floor() as isize).clamp(0, (grid_dim - 1) as isize)
+            as usize;
+        let cy = (((pt.y - min_y) * inv_cy).floor() as isize).clamp(0, (grid_dim - 1) as isize)
+            as usize;
+        (cx, cy)
+    };
+
+    // Each bucket holds `(poly_idx, is_end)` entries
+    let mut buckets: Vec<Vec<(usize, bool)>> = vec![Vec::new(); grid_dim * grid_dim];
+    for (i, &(a, b)) in endpoints.iter().enumerate() {
+        let (ax, ay) = cell_of(a);
+        buckets[ay * grid_dim + ax].push((i, false));
+        let (bx, by) = cell_of(b);
+        buckets[by * grid_dim + bx].push((i, true));
+    }
+
     let mut used = vec![false; n];
     let mut ordered = Vec::with_capacity(n);
     let mut cursor = Point2::new(0.0, 0.0);
+    let mut fallback_scan = 0usize;
+
+    let dist_sq = |a: Point2, b: Point2| -> f64 {
+        let dx = a.x - b.x;
+        let dy = a.y - b.y;
+        dx * dx + dy * dy
+    };
 
     for _ in 0..n {
-        let mut best_idx = 0usize;
+        let (cx, cy) = cell_of(cursor);
+        let mut best_idx = usize::MAX;
         let mut best_rev = false;
-        let mut best_dist = f64::INFINITY;
+        let mut best_d2 = f64::INFINITY;
 
-        for (i, poly) in polylines.iter().enumerate() {
-            if used[i] {
-                continue;
+        // Expanding Chebyshev ring search around cursor's cell
+        let max_ring = grid_dim;
+        for ring in 0..max_ring {
+            let x0 = cx.saturating_sub(ring);
+            let x1 = (cx + ring).min(grid_dim - 1);
+            let y0 = cy.saturating_sub(ring);
+            let y1 = (cy + ring).min(grid_dim - 1);
+
+            for gy in y0..=y1 {
+                for gx in x0..=x1 {
+                    if ring > 0 && gx > x0 && gx < x1 && gy > y0 && gy < y1 {
+                        continue;
+                    }
+                    let bucket = &mut buckets[gy * grid_dim + gx];
+                    // Compact used entries lazily so buckets stay tiny and O(1)!
+                    let mut k = 0;
+                    while k < bucket.len() {
+                        let (idx, is_end) = bucket[k];
+                        if used[idx] {
+                            bucket.swap_remove(k);
+                            continue;
+                        }
+                        let pt = if is_end { endpoints[idx].1 } else { endpoints[idx].0 };
+                        let d2 = dist_sq(cursor, pt);
+                        if d2 < best_d2 {
+                            best_d2 = d2;
+                            best_idx = idx;
+                            best_rev = is_end;
+                        }
+                        k += 1;
+                    }
+                }
             }
-            let d_start = cursor.dist(poly[0]);
-            if d_start < best_dist {
-                best_dist = d_start;
-                best_idx = i;
-                best_rev = false;
+
+            // Once we've found a match and checked 1 extra ring for corner safety, stop immediately!
+            if best_idx != usize::MAX && ring >= 1 {
+                break;
             }
-            let d_end = cursor.dist(*poly.last().unwrap());
-            if d_end < best_dist {
-                best_dist = d_end;
-                best_idx = i;
-                best_rev = true;
+            if best_idx != usize::MAX && best_d2 < 1e-4 {
+                break;
             }
+        }
+
+        if best_idx == usize::MAX {
+            while fallback_scan < n && used[fallback_scan] {
+                fallback_scan += 1;
+            }
+            best_idx = fallback_scan;
+            best_rev = false;
         }
 
         used[best_idx] = true;

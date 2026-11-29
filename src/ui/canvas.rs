@@ -8,6 +8,7 @@ use crate::types::{
 };
 use crate::ui::icons::{icon_button, Icon};
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CanvasTool {
     Select,

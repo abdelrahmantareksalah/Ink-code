@@ -6,9 +6,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use egui::{
-    Color32, ColorImage, Context, RichText, ScrollArea, TextEdit, TextureHandle, TextureOptions,
-};
+use egui::{Color32, Context, RichText, ScrollArea, TextEdit};
 
 use crate::gcode::{
     generate_frame_commands, generate_gcode, parse_gcode, transform_vector_to_bed,
@@ -16,57 +14,31 @@ use crate::gcode::{
 use crate::grbl::{GrblController, MachineStatus};
 use crate::music::{generate_music_gcode, MusicSettings};
 use crate::persistence::{load_state, save_state, PersistedState, PlotterProfile};
-use crate::sketch::{shape_to_vector_doc, text_to_vector_doc, SketchFont};
-use crate::svg_io::{export_svg_file, load_svg_file, vector_to_svg_string};
+use crate::studio::{StudioFrameActions, StudioState};
+use crate::svg_io::{export_svg_file, vector_to_svg_string};
 use crate::types::{
-    BedSettings, PenMechanism, PenSettings, PlotStats, Point2, Polyline, ToolpathSegment,
+    BedSettings, PaperPreset, PenMechanism, PenSettings, PlotStats, ToolpathSegment,
     TransformSettings, VectorDocument,
 };
-use crate::ui::canvas::{BedCanvasState, CanvasTool, LayerCanvasInfo};
+use crate::ui::canvas::{BedCanvasState, CanvasTool};
 use crate::ui::icons::{icon_button, icon_button_colored, icon_tab, paint_icon, Icon};
-use crate::ui::left_panel::{draw_left_panel, LeftTab, SketchState};
-use crate::vectorizer::{
-    vectorize_image, DetailPreset, LoadedRasterImage, VectorizeMode, VectorizeSettings,
-};
+use crate::ui::left_panel::{draw_grbl_control_panel, draw_machine_setup_panel};
+use crate::vectorizer::VectorizeSettings;
+
+/// Clean top-level workspaces in exact user-requested order:
+/// Control (default) | Studio | G-Code | Settings
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Workspace {
+    Control,
+    Studio,
+    Gcode,
+    Settings,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CenterTab {
-    Visualizer,
-    GcodeEditor,
-    VectorSvg,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LayerKind {
-    Image,
-    Text { text: String, font: SketchFont },
-    VectorShape,
-}
-
-impl LayerKind {
-    pub fn badge(&self) -> &'static str {
-        match self {
-            LayerKind::Image => "IMAGE",
-            LayerKind::Text { .. } => "TEXT",
-            LayerKind::VectorShape => "SHAPE",
-        }
-    }
-}
-
-pub struct ImageLayer {
-    pub id: u64,
-    pub name: String,
-    pub kind: LayerKind,
-    pub visible: bool,
-    pub raster_image: Option<LoadedRasterImage>,
-    pub orig_preview_tex: Option<TextureHandle>,
-    pub proc_preview_tex: Option<TextureHandle>,
-    pub vec_settings: VectorizeSettings,
-    pub vector_doc: VectorDocument,
-    pub transform: TransformSettings,
-    pub last_vectorize_ms: f64,
-    pub bounds_min: Option<Point2>,
-    pub bounds_max: Option<Point2>,
+enum CodeViewMode {
+    Gcode,
+    Svg,
 }
 
 pub struct PlotterApp {
@@ -85,12 +57,10 @@ pub struct PlotterApp {
     last_known_mpos: [f64; 3],
     last_session_pos: Option<[f64; 3]>,
 
-    // Multi-picture layers
-    layers: Vec<ImageLayer>,
-    selected_layer: usize,
-    next_layer_id: u64,
-    default_vec_settings: VectorizeSettings,
-    empty_vector_doc: VectorDocument,
+    // Unified MS Paint Studio
+    studio: StudioState,
+    vec_settings: VectorizeSettings,
+    vector_doc: VectorDocument,
     svg_preview_text: String,
 
     // Plotter & G-Code state
@@ -108,12 +78,11 @@ pub struct PlotterApp {
     loaded_file_label: String,
 
     // UI state
-    left_tab: LeftTab,
-    sketch: SketchState,
+    workspace: Workspace,
+    code_view_mode: CodeViewMode,
     music: MusicSettings,
-    center_tab: CenterTab,
     canvas: BedCanvasState,
-    status_toast: Option<(String, bool)>,
+    status_toast: Option<(String, bool, Instant)>,
 }
 
 impl PlotterApp {
@@ -130,12 +99,17 @@ impl PlotterApp {
         } else {
             None
         };
+        let studio = StudioState::new(&saved.bed);
 
         Self {
             grbl: GrblController::new(),
             available_ports: ports,
             selected_port,
-            baud_rate: if saved.last_baud > 0 { saved.last_baud } else { 115200 },
+            baud_rate: if saved.last_baud > 0 {
+                saved.last_baud
+            } else {
+                115200
+            },
             last_port_scan: Instant::now(),
             console_input: String::new(),
             console_history: saved.command_history,
@@ -145,11 +119,9 @@ impl PlotterApp {
             jog_feed: 2000,
             last_known_mpos: saved.last_mpos,
             last_session_pos,
-            layers: Vec::new(),
-            selected_layer: 0,
-            next_layer_id: 1,
-            default_vec_settings: VectorizeSettings::default(),
-            empty_vector_doc: VectorDocument::default(),
+            studio,
+            vec_settings: VectorizeSettings::default(),
+            vector_doc: VectorDocument::default(),
             svg_preview_text: String::new(),
             bed: saved.bed,
             transform: saved.transform,
@@ -165,11 +137,10 @@ impl PlotterApp {
                 in_bounds: true,
                 ..Default::default()
             },
-            loaded_file_label: "No file loaded".to_string(),
-            left_tab: LeftTab::Control,
-            sketch: SketchState::default(),
+            loaded_file_label: "Studio Canvas".to_string(),
+            workspace: Workspace::Control,
+            code_view_mode: CodeViewMode::Gcode,
             music: MusicSettings::default(),
-            center_tab: CenterTab::Visualizer,
             canvas: BedCanvasState::default(),
             status_toast: None,
         }
@@ -191,231 +162,148 @@ impl PlotterApp {
         save_state(&state);
     }
 
-    fn add_text_layer_at(&mut self, pos: Point2) {
-        let txt = self.sketch.text_input.clone();
-        let font = self.sketch.font;
-        match text_to_vector_doc(&txt, font, 48.0, self.pen.pen_tip_mm) {
-            Ok(doc) => {
-                let id = self.next_layer_id;
-                self.next_layer_id += 1;
-                let name = doc.source_name.clone();
-                let mut tr = self.transform.clone();
-                tr.anchor_x = (pos.x * 10.0).round() / 10.0;
-                tr.anchor_y = (pos.y * 10.0).round() / 10.0;
-                tr.custom_width_mm = self.sketch.text_width_mm;
-                tr.custom_height_mm = self.sketch.text_width_mm;
-                tr.keep_aspect_ratio = true;
-                tr.paper_preset = crate::types::PaperPreset::CustomFree;
-                self.layers.push(ImageLayer {
-                    id,
-                    name: name.clone(),
-                    kind: LayerKind::Text { text: txt, font },
-                    visible: true,
-                    raster_image: None,
-                    orig_preview_tex: None,
-                    proc_preview_tex: None,
-                    vec_settings: self.default_vec_settings.clone(),
-                    vector_doc: doc,
-                    transform: tr,
-                    last_vectorize_ms: 0.0,
-                    bounds_min: None,
-                    bounds_max: None,
-                });
-                self.selected_layer = self.layers.len() - 1;
-                self.rebuild_gcode_from_vector(false);
-                self.set_toast(format!("Added '{name}' to bed"), false);
-            }
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    fn add_shape_layer_at(
-        &mut self,
-        shape: crate::sketch::SketchShape,
-        pos: Point2,
-        w: f64,
-        h: f64,
-    ) {
-        let doc = shape_to_vector_doc(shape, w, h);
-        let id = self.next_layer_id;
-        self.next_layer_id += 1;
-        let name = doc.source_name.clone();
-        let mut tr = self.transform.clone();
-        tr.anchor_x = (pos.x * 10.0).round() / 10.0;
-        tr.anchor_y = (pos.y * 10.0).round() / 10.0;
-        tr.custom_width_mm = (w * 10.0).round() / 10.0;
-        tr.custom_height_mm = (h * 10.0).round() / 10.0;
-        tr.keep_aspect_ratio = false;
-        tr.paper_preset = crate::types::PaperPreset::CustomFree;
-        self.layers.push(ImageLayer {
-            id,
-            name: name.clone(),
-            kind: LayerKind::VectorShape,
-            visible: true,
-            raster_image: None,
-            orig_preview_tex: None,
-            proc_preview_tex: None,
-            vec_settings: self.default_vec_settings.clone(),
-            vector_doc: doc,
-            transform: tr,
-            last_vectorize_ms: 0.0,
-            bounds_min: None,
-            bounds_max: None,
-        });
-        self.selected_layer = self.layers.len() - 1;
-        self.rebuild_gcode_from_vector(false);
-        self.set_toast(format!("Added shape '{name}' to bed"), false);
-    }
-
     fn set_toast(&mut self, msg: impl Into<String>, is_err: bool) {
         let m = msg.into();
         self.grbl.log_info(m.clone());
-        self.status_toast = Some((m, is_err));
+        self.status_toast = Some((m, is_err, Instant::now()));
     }
 
-    fn open_raster_image(&mut self, ctx: &Context) {
-        let files = rfd::FileDialog::new()
-            .set_title("Add Raster Image(s) (PNG / JPEG)")
-            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"])
-            .pick_files();
-
-        if let Some(paths) = files {
-            for path in paths {
-                self.load_raster_path(ctx, path);
+    /// Fast incremental bed preview update (kept for optional use).
+    #[allow(dead_code)]
+    fn rebuild_preview_segments_fast(&mut self) {
+        self.vector_doc = self
+            .studio
+            .assemble_combined_vector_doc(&self.loaded_file_label);
+        if self.vector_doc.is_empty() {
+            self.segments.clear();
+            self.stats = PlotStats {
+                in_bounds: true,
+                ..Default::default()
+            };
+            return;
+        }
+        let bed_polys = self.map_vector_doc_to_bed();
+        let mut segs = Vec::with_capacity(bed_polys.len() * 4);
+        let mut stats = crate::gcode::compute_polyline_stats(&bed_polys, &self.pen, &self.bed);
+        for poly in &bed_polys {
+            for w in poly.windows(2) {
+                segs.push(ToolpathSegment {
+                    from: w[0],
+                    to: w[1],
+                    is_draw: true,
+                    gcode_line: 0,
+                });
             }
+        }
+        stats.draw_segments = segs.len();
+        self.segments = segs;
+        self.stats = stats;
+    }
+
+    fn map_vector_doc_to_bed(&self) -> Vec<crate::types::Polyline> {
+        let margin = self.transform.margin_mm.clamp(0.0, 40.0);
+        let usable_w = (self.bed.width_mm - margin * 2.0).max(10.0);
+        let usable_h = (self.bed.height_mm - margin * 2.0).max(10.0);
+        let art_w = (self.studio.artboard.width_px as f64).max(1.0);
+        let art_h = (self.studio.artboard.height_px as f64).max(1.0);
+
+        let scale = (usable_w / art_w).min(usable_h / art_h);
+        let ox = (self.bed.width_mm - art_w * scale) * 0.5;
+        let oy = (self.bed.height_mm - art_h * scale) * 0.5;
+
+        let mut bed_polys = Vec::with_capacity(self.vector_doc.polylines.len());
+        for poly in &self.vector_doc.polylines {
+            if poly.len() < 2 {
+                continue;
+            }
+            let mapped = poly
+                .iter()
+                .map(|pt| {
+                    let bx = ox + pt.x * scale;
+                    let by = oy + (art_h - pt.y) * scale;
+                    crate::types::Point2::new(
+                        (bx * 100.0).round() / 100.0,
+                        (by * 100.0).round() / 100.0,
+                    )
+                })
+                .collect();
+            bed_polys.push(mapped);
+        }
+        bed_polys
+    }
+
+    /// Assemble full optimized G-code & SVG once all chunks or smart object edits finish.
+    fn rebuild_gcode_from_studio_vector(&mut self) {
+        self.vector_doc = self
+            .studio
+            .assemble_combined_vector_doc(&self.loaded_file_label);
+        if self.vector_doc.is_empty() {
+            self.svg_preview_text.clear();
+            self.gcode_text.clear();
+            self.segments.clear();
+            self.stats = PlotStats {
+                in_bounds: true,
+                ..Default::default()
+            };
+            self.gcode_dirty = false;
+            return;
+        }
+
+        self.svg_preview_text =
+            vector_to_svg_string(&self.vector_doc, self.pen.pen_tip_mm.max(0.3));
+        let bed_polys = self.map_vector_doc_to_bed();
+
+        let ordered = if self.pen.optimize_paths {
+            crate::gcode::optimize_polyline_order(bed_polys)
+        } else {
+            bed_polys
+        };
+
+        let (gcode, segs, stats) = generate_gcode(&ordered, &self.pen, &self.bed);
+        self.gcode_text = gcode;
+        self.segments = segs;
+        self.stats = stats;
+        self.gcode_dirty = false;
+        self.manual_gcode_mode = false;
+    }
+
+    fn paste_file_into_studio(&mut self, ctx: &Context) {
+        let file = rfd::FileDialog::new()
+            .set_title("Import Image or SVG into Studio")
+            .add_filter(
+                "Images & Vector",
+                &["png", "jpg", "jpeg", "bmp", "webp", "gif", "svg"],
+            )
+            .pick_file();
+
+        if let Some(path) = file {
+            self.import_path_into_studio(ctx, path);
         }
     }
 
-    fn load_raster_path(&mut self, ctx: &Context, path: PathBuf) {
-        let mut settings = self.default_vec_settings.clone();
-        match LoadedRasterImage::load_from_path(&path, settings.max_working_dim) {
-            Ok(loaded) => {
-                let name = loaded.file_name.clone();
-                let otsu = loaded.compute_otsu_threshold(&settings);
-                settings.threshold = otsu;
+    fn import_path_into_studio(&mut self, ctx: &Context, path: PathBuf) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_lowercase();
 
-                let id = self.next_layer_id;
-                self.next_layer_id += 1;
+        let res = if ext == "svg" {
+            self.studio
+                .add_svg_object(&path, self.pen.quality, self.pen.pen_tip_mm)
+        } else {
+            self.studio.add_raster_object(ctx, &path)
+        };
 
-                let orig_tex = rgba_to_texture(
-                    ctx,
-                    &format!("orig_preview_{id}"),
-                    &loaded.preview_orig_rgba,
-                );
-                let mut tr = self.transform.clone();
-                let offset = ((self.layers.len() % 5) as f64) * 12.0;
-                tr.anchor_x = (self.bed.width_mm * 0.5 + offset).min(self.bed.width_mm - 20.0);
-                tr.anchor_y = (self.bed.height_mm * 0.5 - offset).max(20.0);
-
-                let layer = ImageLayer {
-                    id,
-                    name: name.clone(),
-                    kind: LayerKind::Image,
-                    visible: true,
-                    raster_image: Some(loaded),
-                    orig_preview_tex: Some(orig_tex),
-                    proc_preview_tex: None,
-                    vec_settings: settings,
-                    vector_doc: VectorDocument::default(),
-                    transform: tr,
-                    last_vectorize_ms: 0.0,
-                    bounds_min: None,
-                    bounds_max: None,
-                };
-
-                self.layers.push(layer);
-                self.selected_layer = self.layers.len() - 1;
-                self.loaded_file_label = if self.layers.len() == 1 {
-                    name.clone()
-                } else {
-                    format!("{} pictures", self.layers.len())
-                };
-                self.left_tab = LeftTab::Features;
-                self.manual_gcode_mode = false;
-                self.run_vectorize_and_build(ctx);
+        match res {
+            Ok(name) => {
+                self.loaded_file_label = name.clone();
+                self.workspace = Workspace::Studio;
+                self.rebuild_gcode_from_studio_vector();
                 self.set_toast(
-                    format!(
-                        "Added & vectorized '{}' (Auto Otsu threshold: {})",
-                        name, otsu
-                    ),
+                    format!("Imported '{name}' — click it anytime to edit all options!"),
                     false,
                 );
-            }
-            Err(e) => self.set_toast(e, true),
-        }
-    }
-
-    fn run_vectorize_and_build(&mut self, ctx: &Context) {
-        let idx = self.selected_layer;
-        let Some(layer) = self.layers.get_mut(idx) else {
-            return;
-        };
-        let Some(ref img) = layer.raster_image else {
-            return;
-        };
-        let t0 = Instant::now();
-        let proc_rgba = img.generate_processed_preview(&layer.vec_settings);
-        layer.proc_preview_tex = Some(rgba_to_texture(
-            ctx,
-            &format!("proc_preview_{}", layer.id),
-            &proc_rgba,
-        ));
-
-        let doc = vectorize_image(img, &layer.vec_settings);
-        layer.last_vectorize_ms = t0.elapsed().as_secs_f64() * 1000.0;
-        layer.vector_doc = doc;
-        self.manual_gcode_mode = false;
-        self.rebuild_gcode_from_vector(false);
-    }
-
-    fn open_svg_dialog(&mut self) {
-        let files = rfd::FileDialog::new()
-            .set_title("Add Vector SVG File(s)")
-            .add_filter("SVG Vector", &["svg"])
-            .pick_files();
-        if let Some(paths) = files {
-            for path in paths {
-                self.load_svg_path(path);
-            }
-        }
-    }
-
-    fn load_svg_path(&mut self, path: PathBuf) {
-        match load_svg_file(&path, self.pen.quality, self.pen.pen_tip_mm, false) {
-            Ok(doc) => {
-                let id = self.next_layer_id;
-                self.next_layer_id += 1;
-                let name = doc.source_name.clone();
-                let count = doc.polylines.len();
-                let mut tr = self.transform.clone();
-                let offset = ((self.layers.len() % 5) as f64) * 12.0;
-                tr.anchor_x = (self.bed.width_mm * 0.5 + offset).min(self.bed.width_mm - 20.0);
-                tr.anchor_y = (self.bed.height_mm * 0.5 - offset).max(20.0);
-
-                self.layers.push(ImageLayer {
-                    id,
-                    name: name.clone(),
-                    kind: LayerKind::VectorShape,
-                    visible: true,
-                    raster_image: None,
-                    orig_preview_tex: None,
-                    proc_preview_tex: None,
-                    vec_settings: self.default_vec_settings.clone(),
-                    vector_doc: doc,
-                    transform: tr,
-                    last_vectorize_ms: 0.0,
-                    bounds_min: None,
-                    bounds_max: None,
-                });
-                self.selected_layer = self.layers.len() - 1;
-                self.loaded_file_label = if self.layers.len() == 1 {
-                    name.clone()
-                } else {
-                    format!("{} pictures", self.layers.len())
-                };
-                self.manual_gcode_mode = false;
-                self.rebuild_gcode_from_vector(false);
-                self.set_toast(format!("Added SVG '{name}' ({count} paths)"), false);
             }
             Err(e) => self.set_toast(e, true),
         }
@@ -440,6 +328,8 @@ impl PlotterApp {
                     let (segs, stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
                     self.segments = segs;
                     self.stats = stats;
+                    self.workspace = Workspace::Gcode;
+                    self.code_view_mode = CodeViewMode::Gcode;
                     self.set_toast(
                         format!("Loaded G-Code '{}'", self.loaded_file_label),
                         false,
@@ -451,18 +341,16 @@ impl PlotterApp {
     }
 
     fn export_svg_dialog(&mut self) {
-        let doc = self.layers.get(self.selected_layer).map(|l| &l.vector_doc);
-        let Some(doc) = doc.filter(|d| !d.is_empty()) else {
-            self.set_toast("No vector paths to export.", true);
+        if self.vector_doc.is_empty() {
+            self.set_toast("No vector paths to export yet — draw or paste in Studio first.", true);
             return;
-        };
+        }
         let default_name = format!(
             "{}.svg",
-            self.layers[self.selected_layer]
-                .name
+            self.loaded_file_label
                 .rsplit_once('.')
                 .map(|(stem, _)| stem)
-                .unwrap_or("vectorized")
+                .unwrap_or("studio_drawing")
         );
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Export Vector SVG")
@@ -470,7 +358,7 @@ impl PlotterApp {
             .add_filter("SVG Vector", &["svg"])
             .save_file()
         {
-            match export_svg_file(doc, &path, self.pen.pen_tip_mm.max(0.3)) {
+            match export_svg_file(&self.vector_doc, &path, self.pen.pen_tip_mm.max(0.3)) {
                 Ok(()) => self.set_toast(format!("Exported SVG to {}", path.display()), false),
                 Err(e) => self.set_toast(e, true),
             }
@@ -502,83 +390,13 @@ impl PlotterApp {
         }
     }
 
-    fn rebuild_gcode_from_vector(&mut self, is_interacting: bool) {
-        let mut combined_polylines: Vec<Polyline> = Vec::new();
-        for layer in &mut self.layers {
-            if layer.vector_doc.is_empty() {
-                layer.bounds_min = None;
-                layer.bounds_max = None;
-                continue;
-            }
-            let polys = transform_vector_to_bed(
-                &layer.vector_doc,
-                &layer.transform,
-                &self.pen,
-                !is_interacting,
-            );
-            let mut min_x = f64::INFINITY;
-            let mut min_y = f64::INFINITY;
-            let mut max_x = f64::NEG_INFINITY;
-            let mut max_y = f64::NEG_INFINITY;
-            let mut any = false;
-            for poly in &polys {
-                for pt in poly {
-                    any = true;
-                    min_x = min_x.min(pt.x);
-                    min_y = min_y.min(pt.y);
-                    max_x = max_x.max(pt.x);
-                    max_y = max_y.max(pt.y);
-                }
-            }
-            if any {
-                layer.bounds_min = Some(Point2::new(min_x, min_y));
-                layer.bounds_max = Some(Point2::new(max_x, max_y));
-            } else {
-                layer.bounds_min = None;
-                layer.bounds_max = None;
-            }
-            if layer.visible {
-                combined_polylines.extend(polys);
-            }
-        }
-
-        if let Some(sel) = self.layers.get(self.selected_layer) {
-            if !sel.vector_doc.is_empty() {
-                self.svg_preview_text =
-                    vector_to_svg_string(&sel.vector_doc, self.pen.pen_tip_mm.max(0.3));
-            } else {
-                self.svg_preview_text.clear();
-            }
-        } else {
-            self.svg_preview_text.clear();
-        }
-
-        if combined_polylines.is_empty() {
-            self.gcode_text.clear();
-            self.segments.clear();
-            self.stats = PlotStats {
-                in_bounds: true,
-                ..Default::default()
-            };
-            self.gcode_dirty = false;
-            return;
-        }
-
-        let (gcode, segs, stats) = generate_gcode(&combined_polylines, &self.pen, &self.bed);
-        self.gcode_text = gcode;
-        self.segments = segs;
-        self.stats = stats;
-        self.gcode_dirty = false;
-        self.manual_gcode_mode = false;
-    }
-
     fn apply_edited_gcode(&mut self) {
         let (segs, stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
         self.segments = segs;
         self.stats = stats;
         self.gcode_dirty = false;
         self.manual_gcode_mode = true;
-        self.set_toast("Applied edited G-Code to bed visualizer.", false);
+        self.set_toast("Applied edited G-Code to preview.", false);
     }
 
     fn send_pen_up(&self) {
@@ -609,7 +427,10 @@ impl PlotterApp {
             PenMechanism::CombinedServoAndZ => {
                 self.grbl.send_batch(vec![
                     self.pen.pen_down_cmd.clone(),
-                    format!("G90 G1 Z{:.2} F{}", self.pen.z_down_mm, self.pen.z_feed_rate),
+                    format!(
+                        "G90 G1 Z{:.2} F{}",
+                        self.pen.z_down_mm, self.pen.z_feed_rate
+                    ),
                 ]);
             }
         }
@@ -650,8 +471,28 @@ impl PlotterApp {
             self.grbl.send_batch(cmds);
             self.set_toast("Tracing job frame bounds (Pen UP)...", false);
         } else {
-            self.set_toast("Load or generate a job before framing.", true);
+            self.set_toast("Draw or load a job before framing.", true);
         }
+    }
+
+    fn draw_bed_preview_canvas(&mut self, ui: &mut egui::Ui, grbl_connected: bool, mpos: [f64; 3]) {
+        let live_pos = if grbl_connected { Some(mpos) } else { None };
+        let _ = transform_vector_to_bed;
+        let _ = PaperPreset::CustomFree;
+        self.canvas.draw(
+            ui,
+            &self.bed,
+            &mut self.transform,
+            &self.segments,
+            &self.stats,
+            &[],
+            live_pos,
+            false,
+            CanvasTool::Select,
+            |ui| {
+                ui.label("Switch to Studio to draw, paste images, or edit the artwork.");
+            },
+        );
     }
 }
 
@@ -671,7 +512,17 @@ impl eframe::App for PlotterApp {
             ctx.request_repaint_after(std::time::Duration::from_millis(1500));
         }
 
-        // Auto-scan COM ports every 1.5s so USB devices plugged in after launch appear automatically
+        // Poll any background Studio chunk rendering even if user switched to Control/G-Code
+        if self.workspace != Workspace::Studio && self.studio.chunk_renderer.is_busy() {
+            let (updated, finished) = self.studio.poll_chunks(ctx);
+            if finished {
+                self.rebuild_gcode_from_studio_vector();
+            } else if updated {
+                self.rebuild_preview_segments_fast();
+            }
+        }
+
+        // Auto-scan COM ports every 1.5s
         if self.last_port_scan.elapsed() >= std::time::Duration::from_millis(1500) {
             self.last_port_scan = Instant::now();
             let new_ports = GrblController::list_ports();
@@ -681,7 +532,9 @@ impl eframe::App for PlotterApp {
                     .find(|p| !self.available_ports.contains(p))
                     .cloned();
                 self.available_ports = new_ports;
-                if self.selected_port.is_empty() || !self.available_ports.contains(&self.selected_port) {
+                if self.selected_port.is_empty()
+                    || !self.available_ports.contains(&self.selected_port)
+                {
                     self.selected_port = added
                         .or_else(|| self.available_ports.first().cloned())
                         .unwrap_or_default();
@@ -693,7 +546,7 @@ impl eframe::App for PlotterApp {
             }
         }
 
-        // Support drag-and-drop of PNG/JPEG/SVG/G-code files onto the window!
+        // Drag-and-drop PNG/JPEG/SVG/G-code files onto window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -708,11 +561,8 @@ impl eframe::App for PlotterApp {
                 .unwrap_or("")
                 .to_lowercase();
             match ext.as_str() {
-                "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" => {
-                    self.load_raster_path(ctx, path);
-                }
-                "svg" => {
-                    self.load_svg_path(path);
+                "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "svg" => {
+                    self.import_path_into_studio(ctx, path);
                 }
                 "gcode" | "nc" | "gc" | "ngc" => {
                     if let Ok(text) = fs::read_to_string(&path) {
@@ -726,6 +576,7 @@ impl eframe::App for PlotterApp {
                         let (segs, stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
                         self.segments = segs;
                         self.stats = stats;
+                        self.workspace = Workspace::Gcode;
                     }
                 }
                 _ => {}
@@ -733,18 +584,13 @@ impl eframe::App for PlotterApp {
         }
 
         // ============================================================
-        // 1. TOP MENU BAR + LASERGRBL-STYLE CONNECTION & JOB TOOLBAR
+        // 1. TOP BAR: MENU + ORDER: Control | Studio | G-Code | Settings
         // ============================================================
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            // Menu Bar
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("Open Image (PNG / JPEG)...").clicked() {
-                        self.open_raster_image(ctx);
-                        ui.close_menu();
-                    }
-                    if ui.button("Open Vector (SVG)...").clicked() {
-                        self.open_svg_dialog();
+                    if ui.button("Import Image / SVG into Studio...").clicked() {
+                        self.paste_file_into_studio(ctx);
                         ui.close_menu();
                     }
                     if ui.button("Open G-Code (.gcode / .nc)...").clicked() {
@@ -770,20 +616,14 @@ impl eframe::App for PlotterApp {
                     if ui.button("Scan COM Ports").clicked() {
                         self.available_ports = GrblController::list_ports();
                         if !self.available_ports.contains(&self.selected_port) {
-                            self.selected_port = self.available_ports.first().cloned().unwrap_or_default();
+                            self.selected_port =
+                                self.available_ports.first().cloned().unwrap_or_default();
                         }
-                        ui.close_menu();
-                    }
-                    if ui.button("Home ($H)").clicked() {
-                        self.grbl.send_line("$H");
-                        ui.close_menu();
-                    }
-                    if ui.button("Unlock ($X)").clicked() {
-                        self.grbl.send_line("$X");
                         ui.close_menu();
                     }
                     if ui.button("Read GRBL Settings ($$)").clicked() {
                         self.grbl.send_line("$$");
+                        self.workspace = Workspace::Control;
                         ui.close_menu();
                     }
                     if ui.button("Soft Reset (Ctrl-X)").clicked() {
@@ -792,42 +632,58 @@ impl eframe::App for PlotterApp {
                     }
                 });
 
-                ui.menu_button("Pen", |ui| {
-                    if ui.button("Pen UP").clicked() {
-                        self.send_pen_up();
-                        ui.close_menu();
-                    }
-                    if ui.button("Pen DOWN").clicked() {
-                        self.send_pen_down();
-                        ui.close_menu();
-                    }
-                    if ui.button("Pen Tap Test").clicked() {
-                        self.send_pen_tap();
-                        ui.close_menu();
-                    }
-                    ui.separator();
-                    if ui.button("Frame Job Bounds").clicked() {
-                        self.send_frame();
-                        ui.close_menu();
-                    }
-                });
-
                 ui.menu_button("View", |ui| {
                     if ui.button("Fit Bed to Window").clicked() {
                         self.canvas.initialized_fit = false;
+                        self.studio.viewport.initialized_fit = false;
                         ui.close_menu();
                     }
                     ui.checkbox(&mut self.canvas.show_travel_moves, "Show Rapid Travel (G0)");
                     ui.checkbox(&mut self.canvas.show_grid, "Show Millimeter Grid");
-                    ui.checkbox(&mut self.canvas.show_handles, "Show Transform Handles");
                 });
             });
 
             ui.separator();
 
-            // LaserGRBL-inspired Toolbar Row
             ui.horizontal_wrapped(|ui| {
-                // Serial Port selector
+                // Exact user-requested tab order: Control | Studio | G-Code | Settings
+                icon_tab(
+                    ui,
+                    &mut self.workspace,
+                    Workspace::Control,
+                    Icon::Sliders,
+                    "Control",
+                );
+                icon_tab(
+                    ui,
+                    &mut self.workspace,
+                    Workspace::Studio,
+                    Icon::PenNib,
+                    "Studio",
+                );
+                let gcode_label = if self.gcode_dirty {
+                    "G-Code *"
+                } else {
+                    "G-Code"
+                };
+                icon_tab(
+                    ui,
+                    &mut self.workspace,
+                    Workspace::Gcode,
+                    Icon::Code,
+                    gcode_label,
+                );
+                icon_tab(
+                    ui,
+                    &mut self.workspace,
+                    Workspace::Settings,
+                    Icon::Gear,
+                    "Settings",
+                );
+
+                ui.separator();
+
+                // Serial Connection
                 ui.label(RichText::new("COM:").strong());
                 egui::ComboBox::from_id_salt("toolbar_com_port")
                     .selected_text(if self.selected_port.is_empty() {
@@ -835,7 +691,7 @@ impl eframe::App for PlotterApp {
                     } else {
                         &self.selected_port
                     })
-                    .width(88.0)
+                    .width(84.0)
                     .show_ui(ui, |ui| {
                         for p in &self.available_ports {
                             ui.selectable_value(&mut self.selected_port, p.clone(), p);
@@ -848,13 +704,14 @@ impl eframe::App for PlotterApp {
                 {
                     self.available_ports = GrblController::list_ports();
                     if !self.available_ports.contains(&self.selected_port) {
-                        self.selected_port = self.available_ports.first().cloned().unwrap_or_default();
+                        self.selected_port =
+                            self.available_ports.first().cloned().unwrap_or_default();
                     }
                 }
 
                 egui::ComboBox::from_id_salt("toolbar_baud")
                     .selected_text(format!("{}", self.baud_rate))
-                    .width(74.0)
+                    .width(72.0)
                     .show_ui(ui, |ui| {
                         for &b in &[115200u32, 250000, 57600, 38400, 9600] {
                             ui.selectable_value(&mut self.baud_rate, b, format!("{b}"));
@@ -891,25 +748,11 @@ impl eframe::App for PlotterApp {
 
                 ui.separator();
 
-                // File workflow buttons: PNG/JPEG -> Vector -> G-Code
-                if icon_button(ui, Icon::Image, "Open PNG/JPG").clicked() {
-                    self.open_raster_image(ctx);
-                }
-                if icon_button(ui, Icon::PenNib, "Open SVG").clicked() {
-                    self.open_svg_dialog();
-                }
-                if icon_button(ui, Icon::Save, "Export SVG").clicked() {
-                    self.export_svg_dialog();
-                }
-                if icon_button(ui, Icon::Save, "Save G-Code").clicked() {
-                    self.save_gcode_dialog();
-                }
-
-                ui.separator();
-
-                // LaserGRBL-style Job Execution Bar
-                let can_start =
-                    grbl_state.connected && !grbl_state.streaming && !self.gcode_text.trim().is_empty() && self.stats.in_bounds;
+                // Job Playback Bar
+                let can_start = grbl_state.connected
+                    && !grbl_state.streaming
+                    && !self.gcode_text.trim().is_empty()
+                    && self.stats.in_bounds;
                 if ui
                     .add_enabled_ui(can_start, |ui| {
                         icon_button_colored(
@@ -978,9 +821,18 @@ impl eframe::App for PlotterApp {
             });
         });
 
+        // Auto-expire status toast after 4.5s (8s for errors) so it never lingers on the bar
+        if let Some((_, is_err, ts)) = &self.status_toast {
+            let ttl = if *is_err { 8.0 } else { 4.5 };
+            if ts.elapsed().as_secs_f32() >= ttl {
+                self.status_toast = None;
+            }
+        }
+
         // ============================================================
-        // 2. BOTTOM STATUS BAR (LaserGRBL Style)
+        // 2. BOTTOM STATUS BAR (Zero overlapping text; truncates gracefully!)
         // ============================================================
+        let mut clear_toast = false;
         egui::TopBottomPanel::bottom("bottom_status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 let status_color = match grbl_state.status {
@@ -996,7 +848,15 @@ impl eframe::App for PlotterApp {
                         .color(status_color),
                 );
                 ui.separator();
-                ui.label(&self.loaded_file_label);
+
+                let short_name = if self.loaded_file_label.chars().count() > 22 {
+                    let s: String = self.loaded_file_label.chars().take(19).collect();
+                    format!("{s}...")
+                } else {
+                    self.loaded_file_label.clone()
+                };
+                ui.label(short_name)
+                    .on_hover_text(&self.loaded_file_label);
                 ui.separator();
 
                 let (dw, dh) = self.stats.dimensions_mm();
@@ -1005,7 +865,8 @@ impl eframe::App for PlotterApp {
 
                 if !self.segments.is_empty() {
                     if self.stats.in_bounds {
-                        let (irec, _) = ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        let (irec, _) =
+                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
                         paint_icon(ui, irec, Icon::Check, Color32::from_rgb(46, 204, 113));
                         ui.label(
                             RichText::new("IN BOUNDS")
@@ -1013,7 +874,8 @@ impl eframe::App for PlotterApp {
                                 .color(Color32::from_rgb(46, 204, 113)),
                         );
                     } else {
-                        let (irec, _) = ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
+                        let (irec, _) =
+                            ui.allocate_exact_size(egui::vec2(13.0, 13.0), egui::Sense::hover());
                         paint_icon(ui, irec, Icon::Warning, Color32::from_rgb(231, 76, 60));
                         ui.label(
                             RichText::new("OUT OF BOUNDS")
@@ -1044,129 +906,112 @@ impl eframe::App for PlotterApp {
                     );
                 }
 
-                if let Some((msg, is_err)) = &self.status_toast {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // Render toast strictly inside leftover space with truncation (NEVER overlaps stats!)
+                if let Some((msg, is_err, _)) = &self.status_toast {
+                    if ui.available_width() > 60.0 {
+                        ui.separator();
                         let col = if *is_err {
                             Color32::from_rgb(245, 110, 100)
                         } else {
                             Color32::from_rgb(150, 195, 235)
                         };
-                        ui.label(RichText::new(msg).small().color(col));
-                    });
+                        let resp = ui
+                            .add(
+                                egui::Label::new(RichText::new(msg).small().color(col))
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                            )
+                            .on_hover_text(format!("{msg} (click to dismiss)"));
+                        if resp.clicked() {
+                            clear_toast = true;
+                        }
+                    }
                 }
             });
         });
+        if clear_toast {
+            self.status_toast = None;
+        }
 
         // ============================================================
-        // 3. LEFT PANEL (SOLIDWORKS-STYLE SINGLE-SIDE PROPERTY MANAGER + PICTURES)
+        // 3. WORKSPACE PANELS (Studio gets guaranteed Top Ribbon + Right Live Preview/Inspector!)
         // ============================================================
-        egui::SidePanel::left("left_control_panel")
-            .default_width(355.0)
-            .min_width(320.0)
-            .max_width(480.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                ScrollArea::vertical()
-                    .id_salt("left_panel_main_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        let actions = if let Some(layer) = self.layers.get_mut(self.selected_layer) {
-                            draw_left_panel(
-                                ui,
-                                &mut self.left_tab,
-                                &self.grbl,
-                                &grbl_state,
-                                &mut self.console_input,
-                                &mut self.console_history,
-                                &mut self.history_idx,
-                                &mut self.history_draft,
-                                self.last_session_pos,
-                                &mut self.jog_step_mm,
-                                &mut self.jog_feed,
-                                &layer.raster_image,
-                                &layer.orig_preview_tex,
-                                &layer.proc_preview_tex,
-                                &mut layer.vec_settings,
-                                &layer.vector_doc,
-                                layer.last_vectorize_ms,
-                                &mut self.bed,
-                                &mut layer.transform,
-                                &mut self.pen,
-                                &self.profiles,
-                                &mut self.active_profile,
-                                &mut self.profile_name_input,
-                                &mut self.sketch,
-                                &mut self.music,
-                            )
-                        } else {
-                            draw_left_panel(
-                                ui,
-                                &mut self.left_tab,
-                                &self.grbl,
-                                &grbl_state,
-                                &mut self.console_input,
-                                &mut self.console_history,
-                                &mut self.history_idx,
-                                &mut self.history_draft,
-                                self.last_session_pos,
-                                &mut self.jog_step_mm,
-                                &mut self.jog_feed,
-                                &None,
-                                &None,
-                                &None,
-                                &mut self.default_vec_settings,
-                                &self.empty_vector_doc,
-                                0.0,
-                                &mut self.bed,
-                                &mut self.transform,
-                                &mut self.pen,
-                                &self.profiles,
-                                &mut self.active_profile,
-                                &mut self.profile_name_input,
-                                &mut self.sketch,
-                                &mut self.music,
-                            )
-                        };
+        let mut studio_actions = StudioFrameActions::default();
 
-                        if actions.open_image_dialog {
-                            self.open_raster_image(ctx);
-                        }
-                        if actions.open_svg_dialog {
-                            self.open_svg_dialog();
-                        }
-                        if actions.export_svg_dialog {
-                            self.export_svg_dialog();
-                        }
-                        if actions.auto_otsu {
-                            if let Some(layer) = self.layers.get_mut(self.selected_layer) {
-                                if let Some(ref img) = layer.raster_image {
-                                    layer.vec_settings.threshold =
-                                        img.compute_otsu_threshold(&layer.vec_settings);
-                                }
-                            }
-                            self.run_vectorize_and_build(ctx);
-                        }
-                        if actions.revectorize_now {
-                            self.run_vectorize_and_build(ctx);
-                        }
-                        if actions.center_on_bed {
-                            let cx = (self.bed.width_mm * 0.5 * 10.0).round() / 10.0;
-                            let cy = (self.bed.height_mm * 0.5 * 10.0).round() / 10.0;
-                            if let Some(layer) = self.layers.get_mut(self.selected_layer) {
-                                layer.transform.anchor_x = cx;
-                                layer.transform.anchor_y = cy;
-                            } else {
-                                self.transform.anchor_x = cx;
-                                self.transform.anchor_y = cy;
-                            }
-                            self.rebuild_gcode_from_vector(false);
-                        }
-                        if actions.fit_bed_view {
-                            self.canvas.initialized_fit = false;
-                        }
-                        if actions.rebuild_gcode_now {
-                            self.rebuild_gcode_from_vector(false);
-                        }
+        if self.workspace == Workspace::Studio {
+            if !self.studio.preview_fullscreen {
+                egui::TopBottomPanel::top("studio_ribbon_panel")
+                    .frame(egui::Frame::new().fill(Color32::from_rgb(20, 26, 33)))
+                    .show(ctx, |ui| {
+                        self.studio
+                            .draw_top_ribbon(ctx, ui, &self.vec_settings, &mut studio_actions);
+                    });
+            }
+
+            let show_right = if self.studio.preview_fullscreen {
+                self.studio.preview_fs_show_settings
+            } else {
+                self.studio.show_plotter_preview || self.studio.selected_object.is_some()
+            };
+
+            if show_right {
+                let screen_w = ctx.screen_rect().width().max(800.0);
+                let (panel_id, default_w) = if self.studio.preview_fullscreen {
+                    ("studio_right_fs_settings", 335.0)
+                } else if self.studio.preview_expanded {
+                    (
+                        "studio_right_preview_expanded",
+                        (screen_w * 0.46).clamp(380.0, screen_w - 300.0),
+                    )
+                } else {
+                    ("studio_right_preview_compact", 335.0)
+                };
+                egui::SidePanel::right(panel_id)
+                    .default_width(default_w)
+                    .resizable(true)
+                    .min_width(275.0)
+                    .max_width((screen_w * 0.68).max(420.0))
+                    .frame(
+                        egui::Frame::new()
+                            .fill(Color32::from_rgb(22, 28, 36))
+                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(44, 56, 70)))
+                            .inner_margin(egui::Margin::same(8)),
+                    )
+                    .show(ctx, |ui| {
+                        self.studio.draw_right_panel(
+                            ctx,
+                            ui,
+                            &self.bed,
+                            &self.segments,
+                            &self.stats,
+                            &mut self.vec_settings,
+                            !self.studio.preview_fullscreen,
+                            &mut studio_actions,
+                        );
+                    });
+            }
+        }
+
+        match self.workspace {
+            Workspace::Control => {
+                egui::SidePanel::left("control_sidebar")
+                    .default_width(355.0)
+                    .min_width(320.0)
+                    .max_width(480.0)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        let actions = draw_grbl_control_panel(
+                            ui,
+                            &self.grbl,
+                            &grbl_state,
+                            &mut self.console_input,
+                            &mut self.console_history,
+                            &mut self.history_idx,
+                            &mut self.history_draft,
+                            self.last_session_pos,
+                            &mut self.jog_step_mm,
+                            &mut self.jog_feed,
+                        );
                         if actions.send_pen_up {
                             self.send_pen_up();
                         }
@@ -1192,771 +1037,298 @@ impl eframe::App for PlotterApp {
                         if actions.dismiss_last_pos {
                             self.last_session_pos = None;
                         }
-                        if let Some(name) = actions.load_profile {
-                            if let Some(p) = self.profiles.iter().find(|p| p.name == name).cloned() {
-                                self.bed = p.bed;
-                                self.transform = p.transform.clone();
-                                if let Some(layer) = self.layers.get_mut(self.selected_layer) {
-                                    layer.transform = p.transform;
-                                }
-                                self.pen = p.pen;
-                                self.active_profile = name.clone();
-                                self.canvas.initialized_fit = false;
-                                self.rebuild_gcode_from_vector(false);
-                                self.persist_now();
-                                self.set_toast(format!("Loaded profile '{name}'"), false);
-                            }
-                        }
-                        if let Some(name) = actions.save_profile {
-                            let tr = self
-                                .layers
-                                .get(self.selected_layer)
-                                .map(|l| l.transform.clone())
-                                .unwrap_or_else(|| self.transform.clone());
-                            let prof = PlotterProfile {
-                                name: name.clone(),
-                                bed: self.bed.clone(),
-                                transform: tr,
-                                pen: self.pen.clone(),
-                            };
-                            if let Some(existing) =
-                                self.profiles.iter_mut().find(|p| p.name == name)
-                            {
-                                *existing = prof;
-                            } else {
-                                self.profiles.push(prof);
-                            }
-                            self.active_profile = name.clone();
-                            self.persist_now();
-                            self.set_toast(format!("Saved profile '{name}'"), false);
-                        }
-                        if let Some(name) = actions.delete_profile {
-                            self.profiles.retain(|p| p.name != name);
-                            if self.active_profile == name {
-                                self.active_profile.clear();
-                            }
-                            self.persist_now();
-                            self.set_toast(format!("Deleted profile '{name}'"), false);
-                        }
-                        if actions.add_sketch_text {
-                            let pos = Point2::new(self.bed.width_mm * 0.5, self.bed.height_mm * 0.5);
-                            self.add_text_layer_at(pos);
-                        }
-                        if actions.add_sketch_shape {
-                            let pos = Point2::new(self.bed.width_mm * 0.5, self.bed.height_mm * 0.5);
-                            self.add_shape_layer_at(
-                                self.sketch.shape,
-                                pos,
-                                self.sketch.shape_width_mm,
-                                self.sketch.shape_height_mm,
-                            );
-                        }
-                        if actions.play_music {
-                            let pen_up = match self.pen.mechanism {
-                                PenMechanism::ZAxis => format!("G90 G0 Z{:.2}", self.pen.z_up_mm),
-                                _ => self.pen.pen_up_cmd.clone(),
-                            };
-                            let cmds = generate_music_gcode(&self.music, &pen_up);
-                            self.grbl.send_batch(cmds);
-                            self.set_toast(
-                                format!(
-                                    "Singing! (bounded to {:.0} cm up/down)",
-                                    self.music.max_travel_mm / 10.0
-                                ),
-                                false,
-                            );
-                        }
-                        if actions.load_music_to_editor {
-                            let pen_up = match self.pen.mechanism {
-                                PenMechanism::ZAxis => format!("G90 G0 Z{:.2}", self.pen.z_up_mm),
-                                _ => self.pen.pen_up_cmd.clone(),
-                            };
-                            let cmds = generate_music_gcode(&self.music, &pen_up);
-                            self.gcode_text = cmds.join("\n");
-                            self.gcode_dirty = false;
-                            self.manual_gcode_mode = true;
-                            self.center_tab = CenterTab::GcodeEditor;
-                            self.set_toast("Loaded stepper music G-code into editor.", false);
-                        }
-                        if actions.load_music_txt {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .set_title("Load Music Notes (.txt)")
-                                .add_filter("Text Notes", &["txt"])
-                                .pick_file()
-                            {
-                                match fs::read_to_string(&path) {
-                                    Ok(contents) => {
-                                        self.music.notes_text = contents;
-                                        self.set_toast(
-                                            format!("Loaded notes from {}", path.display()),
-                                            false,
-                                        );
-                                    }
-                                    Err(e) => {
-                                        self.set_toast(format!("Failed to read notes: {e}"), true)
-                                    }
-                                }
-                            }
-                        }
-
-                        // Directly underneath Features or Sketch content: Pictures / Layers list
-                        if matches!(self.left_tab, LeftTab::Features | LeftTab::Sketch) {
-                            ui.add_space(6.0);
-                            egui::Frame::group(ui.style())
-                                .fill(Color32::from_rgb(18, 24, 31))
-                                .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (irec, _) = ui.allocate_exact_size(
-                                    egui::vec2(15.0, 15.0),
-                                    egui::Sense::hover(),
-                                );
-                                paint_icon(
+                    });
+            }
+            Workspace::Settings => {
+                egui::SidePanel::left("settings_sidebar")
+                    .default_width(355.0)
+                    .min_width(320.0)
+                    .max_width(480.0)
+                    .resizable(true)
+                    .show(ctx, |ui| {
+                        ScrollArea::vertical()
+                            .id_salt("settings_sidebar_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let actions = draw_machine_setup_panel(
                                     ui,
-                                    irec,
-                                    Icon::Layers,
-                                    Color32::from_rgb(130, 195, 255),
+                                    &self.grbl,
+                                    &grbl_state,
+                                    &mut self.bed,
+                                    &mut self.pen,
+                                    &self.profiles,
+                                    &mut self.active_profile,
+                                    &mut self.profile_name_input,
+                                    &mut self.music,
                                 );
-                                ui.label(
-                                    RichText::new(format!("Pictures ({})", self.layers.len()))
-                                        .strong(),
+
+                                if actions.fit_bed_view {
+                                    self.canvas.initialized_fit = false;
+                                }
+                                if actions.rebuild_gcode_now {
+                                    self.rebuild_gcode_from_studio_vector();
+                                }
+                                if let Some(name) = actions.load_profile {
+                                    if let Some(p) =
+                                        self.profiles.iter().find(|p| p.name == name).cloned()
+                                    {
+                                        self.bed = p.bed;
+                                        self.transform = p.transform;
+                                        self.pen = p.pen;
+                                        self.active_profile = name.clone();
+                                        self.canvas.initialized_fit = false;
+                                        self.rebuild_gcode_from_studio_vector();
+                                        self.persist_now();
+                                        self.set_toast(format!("Loaded profile '{name}'"), false);
+                                    }
+                                }
+                                if let Some(name) = actions.save_profile {
+                                    let prof = PlotterProfile {
+                                        name: name.clone(),
+                                        bed: self.bed.clone(),
+                                        transform: self.transform.clone(),
+                                        pen: self.pen.clone(),
+                                    };
+                                    if let Some(existing) =
+                                        self.profiles.iter_mut().find(|p| p.name == name)
+                                    {
+                                        *existing = prof;
+                                    } else {
+                                        self.profiles.push(prof);
+                                    }
+                                    self.active_profile = name.clone();
+                                    self.persist_now();
+                                    self.set_toast(format!("Saved profile '{name}'"), false);
+                                }
+                                if let Some(name) = actions.delete_profile {
+                                    self.profiles.retain(|p| p.name != name);
+                                    if self.active_profile == name {
+                                        self.active_profile.clear();
+                                    }
+                                    self.persist_now();
+                                    self.set_toast(format!("Deleted profile '{name}'"), false);
+                                }
+                                if actions.play_music {
+                                    let pen_up = match self.pen.mechanism {
+                                        PenMechanism::ZAxis => {
+                                            format!("G90 G0 Z{:.2}", self.pen.z_up_mm)
+                                        }
+                                        _ => self.pen.pen_up_cmd.clone(),
+                                    };
+                                    let cmds = generate_music_gcode(&self.music, &pen_up);
+                                    self.grbl.send_batch(cmds);
+                                    self.set_toast(
+                                        format!(
+                                            "Singing! (bounded to {:.0} cm up/down)",
+                                            self.music.max_travel_mm / 10.0
+                                        ),
+                                        false,
+                                    );
+                                }
+                                if actions.load_music_to_editor {
+                                    let pen_up = match self.pen.mechanism {
+                                        PenMechanism::ZAxis => {
+                                            format!("G90 G0 Z{:.2}", self.pen.z_up_mm)
+                                        }
+                                        _ => self.pen.pen_up_cmd.clone(),
+                                    };
+                                    let cmds = generate_music_gcode(&self.music, &pen_up);
+                                    self.gcode_text = cmds.join("\n");
+                                    self.gcode_dirty = false;
+                                    self.manual_gcode_mode = true;
+                                    self.workspace = Workspace::Gcode;
+                                    self.code_view_mode = CodeViewMode::Gcode;
+                                    self.set_toast(
+                                        "Loaded stepper music G-code into editor.",
+                                        false,
+                                    );
+                                }
+                                if actions.load_music_txt {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_title("Load Music Notes (.txt)")
+                                        .add_filter("Text Notes", &["txt"])
+                                        .pick_file()
+                                    {
+                                        match fs::read_to_string(&path) {
+                                            Ok(contents) => {
+                                                self.music.notes_text = contents;
+                                                self.set_toast(
+                                                    format!("Loaded notes from {}", path.display()),
+                                                    false,
+                                                );
+                                            }
+                                            Err(e) => self.set_toast(
+                                                format!("Failed to read notes: {e}"),
+                                                true,
+                                            ),
+                                        }
+                                    }
+                                }
+                            });
+                    });
+            }
+            Workspace::Studio | Workspace::Gcode => {}
+        }
+
+        // ============================================================
+        // 4. CENTRAL WORKSPACE AREA
+        // ============================================================
+        let central_frame = if self.workspace == Workspace::Studio {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(19, 24, 30))
+                .inner_margin(egui::Margin::ZERO)
+        } else {
+            egui::Frame::central_panel(&ctx.style())
+        };
+        egui::CentralPanel::default()
+            .frame(central_frame)
+            .show(ctx, |ui| match self.workspace {
+            Workspace::Control | Workspace::Settings => {
+                self.draw_bed_preview_canvas(ui, grbl_state.connected, grbl_state.mpos);
+            }
+            Workspace::Studio => {
+                if self.studio.preview_fullscreen {
+                    self.studio.draw_fullscreen_preview(
+                        ctx,
+                        ui,
+                        &self.bed,
+                        &self.segments,
+                        &self.stats,
+                        &mut studio_actions,
+                    );
+                } else {
+                    self.studio.draw_center_canvas(
+                        ctx,
+                        ui,
+                        &self.bed,
+                        &self.vec_settings,
+                        &mut studio_actions,
+                    );
+                }
+                if studio_actions.paste_from_file {
+                    self.paste_file_into_studio(ctx);
+                }
+                // Only rebuild full G-code once all 256 squares finish (or object geometry/SVG changes)!
+                // While streaming, the Studio canvas renders directly from the GPU-cached LivePlotterTex at 144 FPS!
+                if studio_actions.chunks_finished_all || studio_actions.objects_changed {
+                    self.rebuild_gcode_from_studio_vector();
+                }
+                if studio_actions.export_svg {
+                    self.export_svg_dialog();
+                }
+            }
+            Workspace::Gcode => {
+                ui.horizontal(|ui| {
+                    ui.selectable_value(
+                        &mut self.code_view_mode,
+                        CodeViewMode::Gcode,
+                        if self.gcode_dirty {
+                            "G-Code Editor *"
+                        } else {
+                            "G-Code Editor"
+                        },
+                    );
+                    ui.selectable_value(
+                        &mut self.code_view_mode,
+                        CodeViewMode::Svg,
+                        "Vector SVG",
+                    );
+                    ui.separator();
+
+                    match self.code_view_mode {
+                        CodeViewMode::Gcode => {
+                            let line_count = self.gcode_text.lines().count();
+                            ui.label(RichText::new(format!("{line_count} lines")).monospace());
+                            ui.separator();
+                            if ui
+                                .add_enabled_ui(!self.gcode_text.trim().is_empty(), |ui| {
+                                    icon_button(ui, Icon::Check, "Apply to Preview")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                self.apply_edited_gcode();
+                            }
+                            if ui
+                                .add_enabled_ui(!self.vector_doc.is_empty(), |ui| {
+                                    icon_button(ui, Icon::Refresh, "Regenerate")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                self.rebuild_gcode_from_studio_vector();
+                            }
+                            if icon_button(ui, Icon::Save, "Save .gcode").clicked() {
+                                self.save_gcode_dialog();
+                            }
+                            if icon_button(ui, Icon::Copy, "Copy").clicked() {
+                                ui.ctx().copy_text(self.gcode_text.clone());
+                                self.set_toast("Copied G-Code to clipboard.", false);
+                            }
+                        }
+                        CodeViewMode::Svg => {
+                            ui.monospace(format!(
+                                "{} | {} paths | {} points",
+                                self.loaded_file_label,
+                                self.vector_doc.polylines.len(),
+                                self.vector_doc.point_count()
+                            ));
+                            ui.separator();
+                            if ui
+                                .add_enabled_ui(!self.vector_doc.is_empty(), |ui| {
+                                    icon_button(ui, Icon::Save, "Export .svg")
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                self.export_svg_dialog();
+                            }
+                        }
+                    }
+                });
+                ui.separator();
+
+                match self.code_view_mode {
+                    CodeViewMode::Gcode => {
+                        ScrollArea::both()
+                            .id_salt("gcode_editor_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let resp = ui.add_sized(
+                                    ui.available_size(),
+                                    TextEdit::multiline(&mut self.gcode_text)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY),
                                 );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if ui
-                                            .add_enabled(
-                                                !self.layers.is_empty(),
-                                                egui::Button::new("Clear"),
-                                            )
-                                            .clicked()
-                                        {
-                                            self.layers.clear();
-                                            self.selected_layer = 0;
-                                            self.loaded_file_label = "No file loaded".to_string();
-                                            self.rebuild_gcode_from_vector(false);
-                                        }
-                                        if icon_button(ui, Icon::PenNib, "SVG").clicked() {
-                                            self.open_svg_dialog();
-                                        }
-                                        if icon_button(ui, Icon::Plus, "Add").clicked() {
-                                            self.open_raster_image(ctx);
-                                        }
-                                    },
+                                if resp.changed() {
+                                    self.gcode_dirty = true;
+                                }
+                            });
+                    }
+                    CodeViewMode::Svg => {
+                        ScrollArea::both()
+                            .id_salt("svg_xml_scroll")
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let mut read_only_text = if self.svg_preview_text.len() > 200_000 {
+                                    format!(
+                                        "{}\n\n<!-- Truncated preview ({} bytes total). Use 'Export .svg' to save the complete SVG file. -->",
+                                        &self.svg_preview_text[..200_000],
+                                        self.svg_preview_text.len()
+                                    )
+                                } else {
+                                    self.svg_preview_text.clone()
+                                };
+                                ui.add_sized(
+                                    ui.available_size(),
+                                    TextEdit::multiline(&mut read_only_text)
+                                        .code_editor()
+                                        .desired_width(f32::INFINITY),
                                 );
                             });
-
-                            let mut delete_idx: Option<usize> = None;
-                            let mut select_idx: Option<usize> = None;
-                            let mut rebuild_needed = false;
-
-                            if self.layers.is_empty() {
-                                ui.label(
-                                    RichText::new("No pictures yet — click '+ Add' or drop PNG/JPG/SVG onto the bed.")
-                                        .small()
-                                        .color(Color32::from_rgb(145, 160, 178)),
-                                );
-                            } else {
-                                ScrollArea::vertical()
-                                    .id_salt("feature_tree_scroll")
-                                    .max_height(105.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        for (idx, layer) in self.layers.iter_mut().enumerate() {
-                                            let is_sel = idx == self.selected_layer;
-                                            let row_fill = if is_sel {
-                                                Color32::from_rgb(32, 52, 74)
-                                            } else {
-                                                Color32::from_rgb(22, 28, 36)
-                                            };
-                                            let row_stroke = if is_sel {
-                                                egui::Stroke::new(
-                                                    1.2_f32,
-                                                    Color32::from_rgb(241, 196, 15),
-                                                )
-                                            } else {
-                                                egui::Stroke::new(
-                                                    1.0_f32,
-                                                    Color32::from_rgb(40, 50, 62),
-                                                )
-                                            };
-                                            egui::Frame::new()
-                                                .fill(row_fill)
-                                                .stroke(row_stroke)
-                                                .corner_radius(4.0)
-                                                .inner_margin(egui::Margin::symmetric(6, 3))
-                                                .show(ui, |ui| {
-                                                    ui.horizontal(|ui| {
-                                                        if ui.checkbox(&mut layer.visible, "").changed() {
-                                                            rebuild_needed = true;
-                                                        }
-                                                        if let Some(tex) = layer
-                                                            .proc_preview_tex
-                                                            .as_ref()
-                                                            .or(layer.orig_preview_tex.as_ref())
-                                                        {
-                                                            if ui
-                                                                .add(
-                                                                    egui::Image::new((
-                                                                        tex.id(),
-                                                                        egui::vec2(22.0, 22.0),
-                                                                    ))
-                                                                    .sense(egui::Sense::click()),
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                select_idx = Some(idx);
-                                                            }
-                                                        }
-                                                        ui.label(
-                                                            RichText::new(layer.kind.badge())
-                                                                .small()
-                                                                .color(Color32::from_rgb(120, 190, 240)),
-                                                        );
-                                                        let lbl = ui.add(
-                                                            egui::Label::new(
-                                                                RichText::new(&layer.name)
-                                                                    .small()
-                                                                    .strong()
-                                                                    .color(if is_sel {
-                                                                        Color32::WHITE
-                                                                    } else {
-                                                                        Color32::from_rgb(195, 208, 222)
-                                                                    }),
-                                                            )
-                                                            .sense(egui::Sense::click()),
-                                                        );
-                                                        if lbl.clicked() {
-                                                            select_idx = Some(idx);
-                                                        }
-                                                        ui.with_layout(
-                                                            egui::Layout::right_to_left(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                if icon_button(ui, Icon::Trash, "")
-                                                                    .on_hover_text("Delete item")
-                                                                    .clicked()
-                                                                {
-                                                                    delete_idx = Some(idx);
-                                                                }
-                                                                ui.label(
-                                                                    RichText::new(format!(
-                                                                        "({:.0},{:.0}) {:.0}°",
-                                                                        layer.transform.anchor_x,
-                                                                        layer.transform.anchor_y,
-                                                                        layer.transform.rotation_deg
-                                                                    ))
-                                                                    .small()
-                                                                    .color(Color32::from_rgb(
-                                                                        135, 155, 175,
-                                                                    )),
-                                                                );
-                                                            },
-                                                        );
-                                                    });
-                                                });
-                                        }
-                                    });
-                            }
-
-                            if let Some(idx) = select_idx {
-                                self.selected_layer = idx;
-                                if let Some(sel) = self.layers.get(idx) {
-                                    if !sel.vector_doc.is_empty() {
-                                        self.svg_preview_text = vector_to_svg_string(
-                                            &sel.vector_doc,
-                                            self.pen.pen_tip_mm.max(0.3),
-                                        );
-                                    }
-                                }
-                            }
-                            if let Some(idx) = delete_idx {
-                                let removed = self.layers.remove(idx);
-                                if self.selected_layer >= self.layers.len()
-                                    && !self.layers.is_empty()
-                                {
-                                    self.selected_layer = self.layers.len() - 1;
-                                }
-                                self.loaded_file_label = match self.layers.len() {
-                                    0 => "No file loaded".to_string(),
-                                    1 => self.layers[0].name.clone(),
-                                    n => format!("{n} pictures"),
-                                };
-                                self.set_toast(format!("Removed '{}'", removed.name), false);
-                                rebuild_needed = true;
-                            }
-                            if rebuild_needed {
-                                self.rebuild_gcode_from_vector(false);
-                            }
-
-                            if let Some(layer) = self.layers.get_mut(self.selected_layer) {
-                                ui.add_space(3.0);
-                                let mut tr_dirty = false;
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new("X:").small().strong());
-                                    tr_dirty |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut layer.transform.anchor_x)
-                                                .speed(1.0)
-                                                .suffix("mm"),
-                                        )
-                                        .changed();
-                                    ui.label(RichText::new("Y:").small().strong());
-                                    tr_dirty |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut layer.transform.anchor_y)
-                                                .speed(1.0)
-                                                .suffix("mm"),
-                                        )
-                                        .changed();
-                                    ui.label(RichText::new("Angle:").small().strong());
-                                    tr_dirty |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut layer.transform.rotation_deg)
-                                                .range(0.0..=360.0)
-                                                .speed(1.0)
-                                                .suffix("°"),
-                                        )
-                                        .changed();
-                                });
-                                if tr_dirty {
-                                    self.rebuild_gcode_from_vector(false);
-                                }
-                            }
-                        });
-                        }
-                    });
-            });
-
-        // ============================================================
-        // 4. CENTER / RIGHT PANEL: VISUALIZER | G-CODE EDITOR | SVG VIEW
-        // ============================================================
-        egui::CentralPanel::default().show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                icon_tab(
-                    ui,
-                    &mut self.center_tab,
-                    CenterTab::Visualizer,
-                    Icon::Target,
-                    "Bed & Toolpath Visualizer",
-                );
-                let gcode_label = if self.gcode_dirty {
-                    "G-Code Editor *"
-                } else {
-                    "G-Code Editor"
-                };
-                icon_tab(
-                    ui,
-                    &mut self.center_tab,
-                    CenterTab::GcodeEditor,
-                    Icon::Code,
-                    gcode_label,
-                );
-                icon_tab(
-                    ui,
-                    &mut self.center_tab,
-                    CenterTab::VectorSvg,
-                    Icon::PenNib,
-                    "Vector (SVG)",
-                );
-            });
-            ui.separator();
-
-            match self.center_tab {
-                CenterTab::Visualizer => {
-                    let live_pos = if grbl_state.connected {
-                        Some(grbl_state.mpos)
-                    } else {
-                        None
-                    };
-                    let layer_infos: Vec<LayerCanvasInfo> = self
-                        .layers
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(idx, l)| {
-                            Some(LayerCanvasInfo {
-                                name: l.name.clone(),
-                                bounds_min: l.bounds_min?,
-                                bounds_max: l.bounds_max?,
-                                anchor: Point2::new(l.transform.anchor_x, l.transform.anchor_y),
-                                selected: idx == self.selected_layer,
-                                visible: l.visible,
-                            })
-                        })
-                        .collect();
-                    let can_edit = !self.layers.is_empty() && !self.manual_gcode_mode;
-                    let active_tool = if self.left_tab == LeftTab::Sketch {
-                        self.sketch.tool
-                    } else {
-                        CanvasTool::Select
-                    };
-
-                    let mut ctx_rebuild = false;
-                    let mut ctx_revectorize = false;
-                    let mut ctx_delete_selected = false;
-                    let mut ctx_retext: Option<(String, SketchFont)> = None;
-                    let sel_idx_for_ctx = self.selected_layer;
-                    let bed_cx = self.bed.width_mm * 0.5;
-                    let bed_cy = self.bed.height_mm * 0.5;
-
-                    let res = {
-                        let layers_ref = &mut self.layers;
-                        let fallback_tr = &mut self.transform;
-                        let selected_layer_ptr = if sel_idx_for_ctx < layers_ref.len() {
-                            Some(&mut layers_ref[sel_idx_for_ctx] as *mut ImageLayer)
-                        } else {
-                            None
-                        };
-                        let active_transform = if let Some(ptr) = selected_layer_ptr {
-                            unsafe { &mut (*ptr).transform }
-                        } else {
-                            fallback_tr
-                        };
-
-                        self.canvas.draw(
-                            ui,
-                            &self.bed,
-                            active_transform,
-                            &self.segments,
-                            &self.stats,
-                            &layer_infos,
-                            live_pos,
-                            can_edit,
-                            active_tool,
-                            |ui| {
-                                let Some(ptr) = selected_layer_ptr else {
-                                    ui.label("Right-click any picture, text, or shape on the bed to edit it.");
-                                    return;
-                                };
-                                let layer = unsafe { &mut *ptr };
-                                ui.label(
-                                    RichText::new(format!("[{}] {}", layer.kind.badge(), layer.name))
-                                        .strong()
-                                        .color(Color32::from_rgb(241, 196, 15)),
-                                );
-                                ui.separator();
-
-                                // Common Transform Controls
-                                ui.horizontal(|ui| {
-                                    ui.label("X:");
-                                    ctx_rebuild |= ui
-                                        .add(egui::DragValue::new(&mut layer.transform.anchor_x).speed(1.0).suffix("mm"))
-                                        .changed();
-                                    ui.label("Y:");
-                                    ctx_rebuild |= ui
-                                        .add(egui::DragValue::new(&mut layer.transform.anchor_y).speed(1.0).suffix("mm"))
-                                        .changed();
-                                    ui.label("Angle:");
-                                    ctx_rebuild |= ui
-                                        .add(egui::DragValue::new(&mut layer.transform.rotation_deg).range(0.0..=360.0).speed(1.0).suffix("°"))
-                                        .changed();
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.label("W:");
-                                    ctx_rebuild |= ui
-                                        .add(egui::DragValue::new(&mut layer.transform.custom_width_mm).range(1.0..=2000.0).speed(1.0).suffix("mm"))
-                                        .changed();
-                                    ui.label("H:");
-                                    ctx_rebuild |= ui
-                                        .add(egui::DragValue::new(&mut layer.transform.custom_height_mm).range(1.0..=2000.0).speed(1.0).suffix("mm"))
-                                        .changed();
-                                });
-                                ui.horizontal(|ui| {
-                                    ctx_rebuild |= ui.checkbox(&mut layer.transform.keep_aspect_ratio, "Lock Aspect").changed();
-                                    ctx_rebuild |= ui.checkbox(&mut layer.transform.mirror_h, "Flip H").changed();
-                                    ctx_rebuild |= ui.checkbox(&mut layer.transform.mirror_v, "Flip V").changed();
-                                });
-
-                                ui.separator();
-
-                                // Classifier-Specific Editor
-                                match &mut layer.kind {
-                                    LayerKind::Image => {
-                                        ui.label(RichText::new("Image Vector Settings").small().strong());
-                                        egui::ComboBox::from_id_salt("ctx_vec_mode")
-                                            .selected_text(layer.vec_settings.mode.label())
-                                            .show_ui(ui, |ui| {
-                                                for m in VectorizeMode::ALL {
-                                                    if ui.selectable_value(&mut layer.vec_settings.mode, m, m.label()).changed() {
-                                                        ctx_revectorize = true;
-                                                    }
-                                                }
-                                            });
-                                        ui.horizontal(|ui| {
-                                            let active_p = layer.vec_settings.matching_preset();
-                                            for p in DetailPreset::ALL {
-                                                if ui.selectable_label(active_p == Some(p), p.label()).clicked() {
-                                                    layer.vec_settings.apply_preset(p);
-                                                    ctx_revectorize = true;
-                                                }
-                                            }
-                                        });
-                                        ctx_revectorize |= ui.add(egui::Slider::new(&mut layer.vec_settings.threshold, 1..=254).text("Threshold")).changed();
-                                        ctx_revectorize |= ui.add(egui::Slider::new(&mut layer.vec_settings.brightness, -100..=100).text("Brightness")).changed();
-                                        ctx_revectorize |= ui.add(egui::Slider::new(&mut layer.vec_settings.contrast, 0.2..=3.0).text("Contrast")).changed();
-                                        ctx_revectorize |= ui.add(egui::Slider::new(&mut layer.vec_settings.blur_radius, 0..=4).text("Blur")).changed();
-                                        ctx_revectorize |= ui.checkbox(&mut layer.vec_settings.invert, "Invert").changed();
-                                    }
-                                    LayerKind::Text { text, font } => {
-                                        ui.label(RichText::new("Text Block Settings").small().strong());
-                                        let mut changed_text = ui.text_edit_multiline(text).changed();
-                                        egui::ComboBox::from_id_salt("ctx_text_font")
-                                            .selected_text(font.label())
-                                            .show_ui(ui, |ui| {
-                                                for f in SketchFont::ALL {
-                                                    if ui.selectable_value(font, f, f.label()).changed() {
-                                                        changed_text = true;
-                                                    }
-                                                }
-                                            });
-                                        if changed_text {
-                                            ctx_retext = Some((text.clone(), *font));
-                                        }
-                                    }
-                                    LayerKind::VectorShape => {
-                                        ui.label(RichText::new("Shape / Sketch").small().strong());
-                                    }
-                                }
-
-                                ui.separator();
-                                ui.horizontal(|ui| {
-                                    if ui.button("Center on Bed").clicked() {
-                                        layer.transform.anchor_x = bed_cx;
-                                        layer.transform.anchor_y = bed_cy;
-                                        ctx_rebuild = true;
-                                        ui.close_menu();
-                                    }
-                                    ctx_rebuild |= ui.checkbox(&mut layer.visible, "Visible").changed();
-                                    if ui.button("Delete").clicked() {
-                                        ctx_delete_selected = true;
-                                        ui.close_menu();
-                                    }
-                                });
-                            },
-                        )
-                    };
-
-                    if let Some((new_txt, new_font)) = ctx_retext {
-                        if let Ok(new_doc) = text_to_vector_doc(&new_txt, new_font, 48.0, self.pen.pen_tip_mm) {
-                            if let Some(layer) = self.layers.get_mut(self.selected_layer) {
-                                layer.name = new_doc.source_name.clone();
-                                layer.vector_doc = new_doc;
-                            }
-                            ctx_rebuild = true;
-                        }
                     }
-                    if ctx_delete_selected && self.selected_layer < self.layers.len() {
-                        self.layers.remove(self.selected_layer);
-                        if self.selected_layer >= self.layers.len() && !self.layers.is_empty() {
-                            self.selected_layer = self.layers.len() - 1;
-                        }
-                        ctx_rebuild = true;
-                    }
-                    if ctx_revectorize {
-                        self.run_vectorize_and_build(ctx);
-                    } else if ctx_rebuild {
-                        self.rebuild_gcode_from_vector(false);
-                    }
-
-                    if let Some(erase_idx) = res.erase_layer_index {
-                        if erase_idx < self.layers.len() {
-                            let removed = self.layers.remove(erase_idx);
-                            if self.selected_layer >= self.layers.len() && !self.layers.is_empty() {
-                                self.selected_layer = self.layers.len() - 1;
-                            }
-                            self.set_toast(format!("Erased '{}'", removed.name), false);
-                            self.rebuild_gcode_from_vector(false);
-                        }
-                    }
-                    if let Some(pos_mm) = res.place_text_at_mm {
-                        self.add_text_layer_at(pos_mm);
-                        self.sketch.tool = CanvasTool::Select;
-                    }
-                    if let Some((shape, center_mm, w, h)) = res.finished_shape {
-                        self.add_shape_layer_at(shape, center_mm, w, h);
-                    }
-                    if let Some(stroke) = res.finished_free_stroke {
-                        let mut min_x = f64::INFINITY;
-                        let mut min_y = f64::INFINITY;
-                        let mut max_x = f64::NEG_INFINITY;
-                        let mut max_y = f64::NEG_INFINITY;
-                        for pt in &stroke {
-                            min_x = min_x.min(pt.x);
-                            min_y = min_y.min(pt.y);
-                            max_x = max_x.max(pt.x);
-                            max_y = max_y.max(pt.y);
-                        }
-                        let w = (max_x - min_x).max(1.0);
-                        let h = (max_y - min_y).max(1.0);
-                        let norm_poly: Polyline = stroke
-                            .into_iter()
-                            .map(|pt| Point2::new(pt.x - min_x, max_y - pt.y))
-                            .collect();
-                        let doc = VectorDocument {
-                            polylines: vec![norm_poly],
-                            source_width: w,
-                            source_height: h,
-                            source_name: format!("Sketch #{}", self.next_layer_id),
-                            y_down: true,
-                        };
-                        let id = self.next_layer_id;
-                        self.next_layer_id += 1;
-                        let name = doc.source_name.clone();
-                        let mut tr = self.transform.clone();
-                        tr.anchor_x = (min_x + max_x) * 0.5;
-                        tr.anchor_y = (min_y + max_y) * 0.5;
-                        tr.custom_width_mm = w;
-                        tr.custom_height_mm = h;
-                        tr.keep_aspect_ratio = false;
-                        tr.paper_preset = crate::types::PaperPreset::CustomFree;
-                        self.layers.push(ImageLayer {
-                            id,
-                            name,
-                            kind: LayerKind::VectorShape,
-                            visible: true,
-                            raster_image: None,
-                            orig_preview_tex: None,
-                            proc_preview_tex: None,
-                            vec_settings: self.default_vec_settings.clone(),
-                            vector_doc: doc,
-                            transform: tr,
-                            last_vectorize_ms: 0.0,
-                            bounds_min: None,
-                            bounds_max: None,
-                        });
-                        self.selected_layer = self.layers.len() - 1;
-                        self.rebuild_gcode_from_vector(false);
-                    }
-                    if let Some(new_sel) = res.selected_layer_index {
-                        if new_sel < self.layers.len() {
-                            self.selected_layer = new_sel;
-                        }
-                    }
-                    if res.transform_changed {
-                        self.rebuild_gcode_from_vector(res.is_interacting);
-                    } else if res.interaction_finished {
-                        self.rebuild_gcode_from_vector(false);
-                    }
-                }
-                CenterTab::GcodeEditor => {
-                    ui.horizontal(|ui| {
-                        let line_count = self.gcode_text.lines().count();
-                        ui.label(RichText::new(format!("{line_count} lines")).monospace());
-                        ui.separator();
-                        if ui
-                            .add_enabled_ui(!self.gcode_text.trim().is_empty(), |ui| {
-                                icon_button(ui, Icon::Check, "Apply G-Code to Preview")
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.apply_edited_gcode();
-                        }
-                        if ui
-                            .add_enabled_ui(!self.layers.is_empty(), |ui| {
-                                icon_button(ui, Icon::Refresh, "Regenerate from Vector")
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.rebuild_gcode_from_vector(false);
-                        }
-                        if icon_button(ui, Icon::Save, "Save .gcode").clicked() {
-                            self.save_gcode_dialog();
-                        }
-                        if icon_button(ui, Icon::Copy, "Copy").clicked() {
-                            ui.ctx().copy_text(self.gcode_text.clone());
-                            self.set_toast("Copied G-Code to clipboard.", false);
-                        }
-                    });
-                    ui.add_space(4.0);
-
-                    ScrollArea::both()
-                        .id_salt("gcode_editor_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let resp = ui.add_sized(
-                                ui.available_size(),
-                                TextEdit::multiline(&mut self.gcode_text)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if resp.changed() {
-                                self.gcode_dirty = true;
-                            }
-                        });
-                }
-                CenterTab::VectorSvg => {
-                    let (src_name, poly_count, pt_count, has_doc) =
-                        if let Some(d) = self.layers.get(self.selected_layer).map(|l| &l.vector_doc) {
-                            (
-                                if d.source_name.is_empty() {
-                                    "None".to_string()
-                                } else {
-                                    d.source_name.clone()
-                                },
-                                d.polylines.len(),
-                                d.point_count(),
-                                !d.is_empty(),
-                            )
-                        } else {
-                            ("None".to_string(), 0, 0, false)
-                        };
-                    ui.horizontal(|ui| {
-                        ui.monospace(format!(
-                            "Source: {src_name} | {poly_count} paths | {pt_count} points"
-                        ));
-                        ui.separator();
-                        if ui
-                            .add_enabled_ui(has_doc, |ui| {
-                                icon_button(ui, Icon::Save, "Export .svg")
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.export_svg_dialog();
-                        }
-                        if ui
-                            .add_enabled_ui(has_doc, |ui| {
-                                icon_button(ui, Icon::Gear, "Convert Vector → G-Code")
-                            })
-                            .inner
-                            .clicked()
-                        {
-                            self.rebuild_gcode_from_vector(false);
-                            self.center_tab = CenterTab::Visualizer;
-                        }
-                    });
-                    ui.add_space(4.0);
-
-                    ScrollArea::both()
-                        .id_salt("svg_xml_scroll")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let mut read_only_text = if self.svg_preview_text.len() > 200_000 {
-                                format!(
-                                    "{}\n\n<!-- Truncated preview ({} bytes total). Use 'Export .svg' to save the complete SVG file. -->",
-                                    &self.svg_preview_text[..200_000],
-                                    self.svg_preview_text.len()
-                                )
-                            } else {
-                                self.svg_preview_text.clone()
-                            };
-                            ui.add_sized(
-                                ui.available_size(),
-                                TextEdit::multiline(&mut read_only_text)
-                                    .code_editor()
-                                    .desired_width(f32::INFINITY),
-                            );
-                        });
                 }
             }
         });
     }
-}
-
-fn rgba_to_texture(ctx: &Context, name: &str, img: &image::RgbaImage) -> TextureHandle {
-    let size = [img.width() as usize, img.height() as usize];
-    let color_image = ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-    ctx.load_texture(name, color_image, TextureOptions::LINEAR)
 }

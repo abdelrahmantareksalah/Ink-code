@@ -3,6 +3,7 @@ mod grbl;
 mod music;
 mod persistence;
 mod sketch;
+mod studio;
 mod svg_io;
 mod types;
 mod ui;

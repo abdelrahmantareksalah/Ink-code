@@ -62,6 +62,7 @@ impl SketchFont {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SketchShape {
     Rectangle,
@@ -74,6 +75,7 @@ pub enum SketchShape {
     Arrow,
 }
 
+#[allow(dead_code)]
 impl SketchShape {
     pub const ALL: [SketchShape; 8] = [
         SketchShape::Rectangle,
@@ -100,6 +102,7 @@ impl SketchShape {
     }
 }
 
+#[allow(dead_code)]
 pub fn shape_to_vector_doc(shape: SketchShape, width: f64, height: f64) -> VectorDocument {
     let w = width.max(5.0);
     let h = height.max(5.0);
