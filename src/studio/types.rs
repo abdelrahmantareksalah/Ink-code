@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use egui::Color32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

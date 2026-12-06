@@ -276,6 +276,7 @@ fn stamp_angled_nib(
 }
 
 /// Draw a styled outline polyline for MS Paint shapes using the chosen `ShapeStyle`.
+#[allow(dead_code)]
 pub fn paint_styled_polyline(
     ab: &mut StudioArtboard,
     points: &[(f32, f32)],
@@ -305,6 +306,7 @@ pub fn paint_styled_polyline(
 }
 
 /// Scanline even-odd polygon rasterizer (handles multiple sub-polygons & glyph holes cleanly!).
+#[allow(dead_code)]
 pub fn fill_polygons_styled(
     ab: &mut StudioArtboard,
     polygons: &[Vec<(f32, f32)>],

@@ -405,6 +405,7 @@ impl ActiveShapeSession {
         }
     }
 
+    #[allow(dead_code)]
     pub fn commit_to_artboard(
         &self,
         ab: &mut StudioArtboard,

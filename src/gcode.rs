@@ -507,26 +507,71 @@ pub fn compute_polyline_stats(
     stats
 }
 
-/// Parse user-edited or external G-code back into toolpath segments & stats.
+/// Parse user-edited or external G-code / `.nc` / `.ngc` / `.tap` files back into toolpath segments & stats.
+/// Supports G0/G1 linear moves, G2/G3 CW/CCW arcs (I/J offsets or R radius), G20/G21 units, G90/G91 modes,
+/// `%` delimiters, `N` line numbers, and smart auto-detection of Z-axis vs Servo/Laser vs pure-2D `.nc` files.
 pub fn parse_gcode(
     gcode: &str,
     pen: &PenSettings,
     bed: &BedSettings,
 ) -> (Vec<ToolpathSegment>, PlotStats) {
+    // Lightweight pre-scan so external .nc files using Z-axis plunge OR M3/M5 OR pure 2D G1/G2/G3
+    // always preview accurately regardless of the user's currently configured pen mechanism!
+    let mut file_has_m3_or_s = false;
+    let mut file_z_min = f64::INFINITY;
+    let mut file_z_max = f64::NEG_INFINITY;
+    for raw_line in gcode.lines() {
+        let cleaned = strip_gcode_comments(raw_line).trim().to_uppercase();
+        if cleaned.is_empty() || cleaned.starts_with('%') {
+            continue;
+        }
+        for (ch, val) in tokenize_gcode(&cleaned) {
+            match ch {
+                'M' => {
+                    let m = val.round() as i32;
+                    if m == 3 || m == 4 || m == 5 {
+                        file_has_m3_or_s = true;
+                    }
+                }
+                'S' => {
+                    if val > 0.0 {
+                        file_has_m3_or_s = true;
+                    }
+                }
+                'Z' => {
+                    file_z_min = file_z_min.min(val);
+                    file_z_max = file_z_max.max(val);
+                }
+                _ => {}
+            }
+        }
+    }
+    let file_has_z_plunge = file_z_min.is_finite() && (file_z_max - file_z_min) > 1e-3;
+    let auto_z_mid = if file_has_z_plunge {
+        (file_z_min + file_z_max) * 0.5
+    } else {
+        (pen.z_up_mm + pen.z_down_mm) * 0.5
+    };
+
     let mut segments = Vec::new();
     let mut cursor = Point2::new(0.0, 0.0);
-    let mut cur_z = pen.z_up_mm;
-    let mut modal_g: u32 = 0; // 0 = rapid, 1 = linear draw
+    let mut cur_z = if file_has_z_plunge {
+        file_z_max
+    } else {
+        pen.z_up_mm
+    };
+    let mut modal_g: u32 = 0; // 0 = rapid, 1 = linear, 2 = CW arc, 3 = CCW arc
     let mut absolute = true;
+    let mut arc_ijk_absolute = false; // G91.1 default (incremental I/J), G90.1 = absolute
     let mut unit_scale = 1.0; // G21 mm = 1.0, G20 inch = 25.4
     let mut servo_down = false;
     let mut pen_down_s_threshold = extract_s_value(&pen.pen_down_cmd).unwrap_or(10.0) * 0.5;
     if pen_down_s_threshold <= 0.0 {
         pen_down_s_threshold = 1.0;
     }
-    let z_mid = (pen.z_up_mm + pen.z_down_mm) * 0.5;
 
-    let mut cur_feed = pen.feed_rate as f64;
+    let mut cur_draw_feed = pen.feed_rate as f64;
+    let mut cur_travel_feed = pen.travel_rate as f64;
     let mut stats = PlotStats {
         in_bounds: true,
         ..Default::default()
@@ -540,13 +585,16 @@ pub fn parse_gcode(
 
     for (line_idx, raw_line) in gcode.lines().enumerate() {
         let line = strip_gcode_comments(raw_line).trim().to_uppercase();
-        if line.is_empty() {
+        if line.is_empty() || line.starts_with('%') {
             continue;
         }
 
         let mut x_val: Option<f64> = None;
         let mut y_val: Option<f64> = None;
         let mut z_val: Option<f64> = None;
+        let mut i_val: Option<f64> = None;
+        let mut j_val: Option<f64> = None;
+        let mut r_val: Option<f64> = None;
         let mut s_val: Option<f64> = None;
         let mut p_val: Option<f64> = None;
         let mut is_dwell = false;
@@ -555,16 +603,24 @@ pub fn parse_gcode(
             let (letter, val) = token;
             match letter {
                 'G' => {
-                    let g = val.round() as i32;
-                    match g {
-                        0 => modal_g = 0,
-                        1 | 2 | 3 => modal_g = 1,
-                        4 => is_dwell = true,
-                        20 => unit_scale = 25.4,
-                        21 => unit_scale = 1.0,
-                        90 => absolute = true,
-                        91 => absolute = false,
-                        _ => {}
+                    if (val - 90.1).abs() < 0.05 {
+                        arc_ijk_absolute = true;
+                    } else if (val - 91.1).abs() < 0.05 {
+                        arc_ijk_absolute = false;
+                    } else {
+                        let g = val.round() as i32;
+                        match g {
+                            0 => modal_g = 0,
+                            1 => modal_g = 1,
+                            2 => modal_g = 2,
+                            3 => modal_g = 3,
+                            4 => is_dwell = true,
+                            20 => unit_scale = 25.4,
+                            21 => unit_scale = 1.0,
+                            90 => absolute = true,
+                            91 => absolute = false,
+                            _ => {}
+                        }
                     }
                 }
                 'M' => {
@@ -572,16 +628,23 @@ pub fn parse_gcode(
                     if m == 5 {
                         servo_down = false;
                     } else if m == 3 || m == 4 {
-                        // S value checked below
                         servo_down = true;
                     }
                 }
                 'X' => x_val = Some(val * unit_scale),
                 'Y' => y_val = Some(val * unit_scale),
                 'Z' => z_val = Some(val * unit_scale),
+                'I' => i_val = Some(val * unit_scale),
+                'J' => j_val = Some(val * unit_scale),
+                'R' => r_val = Some(val * unit_scale),
                 'F' => {
                     if val > 0.0 {
-                        cur_feed = val * unit_scale;
+                        let f_mm = val * unit_scale;
+                        if modal_g == 0 {
+                            cur_travel_feed = f_mm;
+                        } else {
+                            cur_draw_feed = f_mm;
+                        }
                     }
                 }
                 'S' => s_val = Some(val),
@@ -603,7 +666,11 @@ pub fn parse_gcode(
             cur_z = if absolute { z } else { cur_z + z };
         }
 
-        if x_val.is_some() || y_val.is_some() {
+        let has_xy_or_arc = x_val.is_some()
+            || y_val.is_some()
+            || ((modal_g == 2 || modal_g == 3) && (i_val.is_some() || j_val.is_some() || r_val.is_some()));
+
+        if has_xy_or_arc {
             let nx = match x_val {
                 Some(x) => {
                     if absolute {
@@ -625,20 +692,48 @@ pub fn parse_gcode(
                 None => cursor.y,
             };
             let target = Point2::new(nx, ny);
-            let dist = cursor.dist(target);
 
-            let pen_is_down = match pen.mechanism {
-                PenMechanism::ServoPwm => modal_g == 1 && servo_down,
-                PenMechanism::ZAxis => modal_g == 1 && cur_z <= z_mid,
-                PenMechanism::CombinedServoAndZ => {
-                    modal_g == 1 && (servo_down || cur_z <= z_mid)
+            let pen_is_down = if modal_g == 0 {
+                false
+            } else if file_has_z_plunge && !file_has_m3_or_s {
+                cur_z <= auto_z_mid
+            } else if file_has_m3_or_s && !file_has_z_plunge {
+                servo_down
+            } else if file_has_z_plunge && file_has_m3_or_s {
+                match pen.mechanism {
+                    PenMechanism::ServoPwm => servo_down && cur_z <= auto_z_mid,
+                    PenMechanism::ZAxis => cur_z <= auto_z_mid,
+                    PenMechanism::CombinedServoAndZ => servo_down || cur_z <= auto_z_mid,
                 }
+            } else {
+                // Pure 2D G0/G1/G2/G3 .nc file with neither Z nor M3/M5
+                true
             };
 
-            if dist > 1e-4 {
+            let move_pts: Vec<Point2> = if modal_g == 2 || modal_g == 3 {
+                interpolate_gcode_arc(
+                    cursor,
+                    target,
+                    i_val,
+                    j_val,
+                    r_val,
+                    modal_g == 2,
+                    arc_ijk_absolute,
+                )
+            } else {
+                vec![cursor, target]
+            };
+
+            for w in move_pts.windows(2) {
+                let a = w[0];
+                let b = w[1];
+                let dist = a.dist(b);
+                if dist <= 1e-4 {
+                    continue;
+                }
                 segments.push(ToolpathSegment {
-                    from: cursor,
-                    to: target,
+                    from: a,
+                    to: b,
                     is_draw: pen_is_down,
                     gcode_line: line_idx,
                 });
@@ -650,9 +745,9 @@ pub fn parse_gcode(
                     }
                     stats.draw_segments += 1;
                     stats.draw_distance_mm += dist;
-                    stats.estimated_seconds += dist / (cur_feed / 60.0).max(1.0);
+                    stats.estimated_seconds += dist / (cur_draw_feed / 60.0).max(1.0);
 
-                    for pt in [cursor, target] {
+                    for pt in [a, b] {
                         min_x = min_x.min(pt.x);
                         min_y = min_y.min(pt.y);
                         max_x = max_x.max(pt.x);
@@ -662,7 +757,7 @@ pub fn parse_gcode(
                     in_path = false;
                     stats.travel_segments += 1;
                     stats.travel_distance_mm += dist;
-                    stats.estimated_seconds += dist / (pen.travel_rate as f64 / 60.0).max(1.0);
+                    stats.estimated_seconds += dist / (cur_travel_feed / 60.0).max(1.0);
                 }
             }
             cursor = target;
@@ -678,6 +773,161 @@ pub fn parse_gcode(
     }
 
     (segments, stats)
+}
+
+/// Interpolate a G02 (CW) or G03 (CCW) circular arc from `start` to `end` into smooth chord segments.
+fn interpolate_gcode_arc(
+    start: Point2,
+    end: Point2,
+    i_val: Option<f64>,
+    j_val: Option<f64>,
+    r_val: Option<f64>,
+    clockwise: bool,
+    ijk_absolute: bool,
+) -> Vec<Point2> {
+    let center = if i_val.is_some() || j_val.is_some() {
+        let iv = i_val.unwrap_or(0.0);
+        let jv = j_val.unwrap_or(0.0);
+        if ijk_absolute {
+            Point2::new(iv, jv)
+        } else {
+            Point2::new(start.x + iv, start.y + jv)
+        }
+    } else if let Some(r_raw) = r_val {
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let chord = dx.hypot(dy);
+        let r = r_raw.abs();
+        if chord < 1e-6 || r < chord * 0.5 - 1e-5 {
+            return vec![start, end];
+        }
+        let h = (r * r - (chord * 0.5).powi(2)).max(0.0).sqrt();
+        let mx = (start.x + end.x) * 0.5;
+        let my = (start.y + end.y) * 0.5;
+        // Left-hand normal (-dy/chord, dx/chord)
+        let nx = -dy / chord;
+        let ny = dx / chord;
+        // Positive R picks shorter arc (<=180 deg); negative R picks longer arc (>180 deg)
+        let sign = if (clockwise && r_raw > 0.0) || (!clockwise && r_raw < 0.0) {
+            -1.0
+        } else {
+            1.0
+        };
+        Point2::new(mx + sign * h * nx, my + sign * h * ny)
+    } else {
+        return vec![start, end];
+    };
+
+    let r0 = start.dist(center);
+    let r1 = end.dist(center);
+    if r0 < 1e-5 {
+        return vec![start, end];
+    }
+
+    let a0 = (start.y - center.y).atan2(start.x - center.x);
+    let a1 = (end.y - center.y).atan2(end.x - center.x);
+    let mut sweep = a1 - a0;
+
+    let is_full_circle = start.dist(end) < 1e-4;
+    if is_full_circle {
+        sweep = if clockwise {
+            -std::f64::consts::TAU
+        } else {
+            std::f64::consts::TAU
+        };
+    } else if clockwise {
+        if sweep >= 0.0 {
+            sweep -= std::f64::consts::TAU;
+        }
+    } else if sweep <= 0.0 {
+        sweep += std::f64::consts::TAU;
+    }
+
+    let arc_len = sweep.abs() * ((r0 + r1) * 0.5);
+    let steps = ((arc_len / 0.8).ceil() as usize).clamp(4, 360);
+    let mut pts = Vec::with_capacity(steps + 1);
+    pts.push(start);
+    for s in 1..steps {
+        let t = s as f64 / steps as f64;
+        let a = a0 + sweep * t;
+        let r = r0 + (r1 - r0) * t;
+        pts.push(Point2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+    }
+    pts.push(end);
+    pts
+}
+
+/// Convert an `.nc` / `.gcode` file's draw toolpaths into a Y-down `VectorDocument` for Studio editing!
+pub fn gcode_to_vector_doc(
+    gcode: &str,
+    name: &str,
+    pen: &PenSettings,
+    bed: &BedSettings,
+) -> Result<VectorDocument, String> {
+    let (segments, _) = parse_gcode(gcode, pen, bed);
+    let mut polylines: Vec<Polyline> = Vec::new();
+    let mut current: Polyline = Vec::new();
+
+    for seg in segments {
+        if seg.is_draw {
+            if let Some(&last) = current.last() {
+                if last.dist(seg.from) <= 0.05 {
+                    current.push(seg.to);
+                } else {
+                    if current.len() >= 2 {
+                        polylines.push(std::mem::take(&mut current));
+                    } else {
+                        current.clear();
+                    }
+                    current.push(seg.from);
+                    current.push(seg.to);
+                }
+            } else {
+                current.push(seg.from);
+                current.push(seg.to);
+            }
+        } else if current.len() >= 2 {
+            polylines.push(std::mem::take(&mut current));
+        } else {
+            current.clear();
+        }
+    }
+    if current.len() >= 2 {
+        polylines.push(current);
+    }
+
+    if polylines.is_empty() {
+        return Err(format!("No draw paths found in '{name}'."));
+    }
+
+    // Flip Y from CNC Y-up into Studio Y-down coordinates cleanly
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for poly in &polylines {
+        for pt in poly {
+            min_x = min_x.min(pt.x);
+            min_y = min_y.min(pt.y);
+            max_x = max_x.max(pt.x);
+            max_y = max_y.max(pt.y);
+        }
+    }
+
+    for poly in &mut polylines {
+        for pt in poly {
+            pt.x -= min_x;
+            pt.y = max_y - pt.y;
+        }
+    }
+
+    Ok(VectorDocument {
+        polylines,
+        source_width: (max_x - min_x).max(1.0),
+        source_height: (max_y - min_y).max(1.0),
+        source_name: name.to_string(),
+        y_down: true,
+    })
 }
 
 /// Generate a dry-run bounding box framing sequence (Pen UP) like LaserGRBL's Frame button.
@@ -758,6 +1008,250 @@ fn extract_s_value(cmd: &str) -> Option<f64> {
     None
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FeedRateMode {
+    Multiply,
+    SetExact,
+}
+
+#[derive(Debug, Clone)]
+pub struct FeedRateAdjustResult {
+    pub gcode: String,
+    pub draw_modified_count: usize,
+    pub travel_modified_count: usize,
+    pub total_modified_count: usize,
+}
+
+/// Adjust or boost separate Drawing (`G1/G2/G3`) and Travel (`G0`) feed rates (`F...`) inside an `.nc` / G-Code file
+/// with NO upper speed limit, while preserving all comments (`(...)` and `;...`), line numbers, arcs, and formatting.
+pub fn adjust_nc_feed_rate(
+    gcode: &str,
+    mode: FeedRateMode,
+    draw_value: f64,
+    travel_value: f64,
+    skip_z_only_plunge: bool,
+) -> FeedRateAdjustResult {
+    let line_ending = if gcode.contains("\r\n") { "\r\n" } else { "\n" };
+    let trailing_newline = gcode.ends_with('\n');
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut draw_modified_count = 0usize;
+    let mut travel_modified_count = 0usize;
+    let mut modal_is_travel = true; // G0 rapid by default until G1/G2/G3 appears
+
+    let format_f = |f: f64| -> String {
+        let clamped = f.max(1.0);
+        let rounded = (clamped * 10.0).round() / 10.0;
+        if (rounded - rounded.round()).abs() < 1e-4 {
+            format!("{:.0}", rounded)
+        } else {
+            format!("{:.1}", rounded)
+        }
+    };
+
+    for raw_line in gcode.lines() {
+        let stripped = strip_gcode_comments(raw_line).to_uppercase();
+        if stripped.trim().is_empty() || stripped.trim().starts_with('%') {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        // Update modal G0 (travel) vs G1/G2/G3 (drawing) and check Z-only plunge safety
+        let mut has_z = false;
+        let mut has_xy = false;
+        for (ch, val) in tokenize_gcode(&stripped) {
+            match ch {
+                'G' => {
+                    let g = val.round() as i32;
+                    if g == 0 {
+                        modal_is_travel = true;
+                    } else if matches!(g, 1..=3) {
+                        modal_is_travel = false;
+                    }
+                }
+                'Z' => has_z = true,
+                'X' | 'Y' | 'I' | 'J' => has_xy = true,
+                _ => {}
+            }
+        }
+
+        if skip_z_only_plunge && has_z && !has_xy {
+            out_lines.push(raw_line.to_string());
+            continue;
+        }
+
+        // Scan raw_line preserving comments & spacing, rewriting F<number> outside comments!
+        let bytes = raw_line.as_bytes();
+        let mut rebuilt = String::with_capacity(raw_line.len() + 12);
+        let mut i = 0usize;
+        let mut in_paren = false;
+        let mut in_semi = false;
+        let mut cur_is_travel = modal_is_travel;
+
+        while i < bytes.len() {
+            let c = bytes[i] as char;
+            if in_semi {
+                rebuilt.push(c);
+                i += 1;
+                continue;
+            }
+            if c == ';' && !in_paren {
+                in_semi = true;
+                rebuilt.push(c);
+                i += 1;
+                continue;
+            }
+            if c == '(' {
+                in_paren = true;
+                rebuilt.push(c);
+                i += 1;
+                continue;
+            }
+            if c == ')' && in_paren {
+                in_paren = false;
+                rebuilt.push(c);
+                i += 1;
+                continue;
+            }
+
+            // Track inline G0 / G1 / G2 / G3 transitions on the same line
+            if !in_paren && (c == 'G' || c == 'g') {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    let nc = bytes[end] as char;
+                    if nc.is_ascii_digit() || nc == '.' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end > start {
+                    if let Ok(g_num) = raw_line[start..end].parse::<f64>() {
+                        let gi = g_num.round() as i32;
+                        if gi == 0 {
+                            cur_is_travel = true;
+                        } else if matches!(gi, 1..=3) {
+                            cur_is_travel = false;
+                        }
+                    }
+                }
+            }
+
+            if !in_paren && (c == 'F' || c == 'f') {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() {
+                    let nc = bytes[end] as char;
+                    if nc.is_ascii_digit() || nc == '.' || nc == '+' || nc == '-' {
+                        end += 1;
+                    } else {
+                        break;
+                    }
+                }
+                if end > start {
+                    if let Ok(old_f) = raw_line[start..end].parse::<f64>() {
+                        if old_f > 0.0 {
+                            let target_param = if cur_is_travel {
+                                travel_value
+                            } else {
+                                draw_value
+                            };
+                            let new_f = match mode {
+                                FeedRateMode::Multiply => (old_f * target_param).max(1.0),
+                                FeedRateMode::SetExact => target_param.max(1.0),
+                            };
+                            rebuilt.push(c);
+                            rebuilt.push_str(&format_f(new_f));
+                            if cur_is_travel {
+                                travel_modified_count += 1;
+                            } else {
+                                draw_modified_count += 1;
+                            }
+                            i = end;
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            rebuilt.push(c);
+            i += 1;
+        }
+
+        out_lines.push(rebuilt);
+    }
+
+    // In SetExact mode, if the file had NO F on drawing moves or NO F on travel moves, inject them cleanly!
+    if mode == FeedRateMode::SetExact {
+        if draw_modified_count == 0 {
+            let target_f = draw_value.max(1.0);
+            for line in &mut out_lines {
+                let stripped = strip_gcode_comments(line).to_uppercase();
+                let mut has_draw_g = false;
+                let mut has_xy = false;
+                for (ch, val) in tokenize_gcode(&stripped) {
+                    if ch == 'G' && matches!(val.round() as i32, 1..=3) {
+                        has_draw_g = true;
+                    } else if matches!(ch, 'X' | 'Y') {
+                        has_xy = true;
+                    }
+                }
+                if has_draw_g && has_xy {
+                    let insert_pos = line.find(';').or_else(|| line.find('(')).unwrap_or(line.len());
+                    let (head, tail) = line.split_at(insert_pos);
+                    let new_line = if tail.is_empty() {
+                        format!("{} F{}", head.trim_end(), format_f(target_f))
+                    } else {
+                        format!("{} F{} {}", head.trim_end(), format_f(target_f), tail)
+                    };
+                    *line = new_line;
+                    draw_modified_count = 1;
+                    break;
+                }
+            }
+        }
+        if travel_modified_count == 0 {
+            let target_f = travel_value.max(1.0);
+            for line in &mut out_lines {
+                let stripped = strip_gcode_comments(line).to_uppercase();
+                let mut has_g0 = false;
+                let mut has_xy = false;
+                for (ch, val) in tokenize_gcode(&stripped) {
+                    if ch == 'G' && val.round() as i32 == 0 {
+                        has_g0 = true;
+                    } else if matches!(ch, 'X' | 'Y') {
+                        has_xy = true;
+                    }
+                }
+                if has_g0 && has_xy {
+                    let insert_pos = line.find(';').or_else(|| line.find('(')).unwrap_or(line.len());
+                    let (head, tail) = line.split_at(insert_pos);
+                    let new_line = if tail.is_empty() {
+                        format!("{} F{}", head.trim_end(), format_f(target_f))
+                    } else {
+                        format!("{} F{} {}", head.trim_end(), format_f(target_f), tail)
+                    };
+                    *line = new_line;
+                    travel_modified_count = 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    let mut joined = out_lines.join(line_ending);
+    if trailing_newline && !joined.ends_with('\n') {
+        joined.push_str(line_ending);
+    }
+
+    FeedRateAdjustResult {
+        gcode: joined,
+        draw_modified_count,
+        travel_modified_count,
+        total_modified_count: draw_modified_count + travel_modified_count,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -795,5 +1289,50 @@ mod tests {
         let p_near = vec![Point2::new(5.0, 5.0), Point2::new(10.0, 5.0)];
         let ordered = optimize_polyline_order(vec![p_far, p_near]);
         assert_eq!(ordered[0][0], Point2::new(5.0, 5.0));
+    }
+
+    #[test]
+    fn parse_nc_file_with_arcs_and_z_plunge() {
+        let nc = "\
+%
+(Test .nc CNC file with Z plunge and G02 semicircle arc)
+N10 G21 G90
+N20 G00 Z5.0
+N30 G00 X10.0 Y20.0
+N40 G01 Z-1.0 F400
+N50 G02 X30.0 Y20.0 I10.0 J0.0 F1200
+N60 G01 X10.0 Y20.0
+N70 G00 Z5.0
+%
+";
+        let pen = PenSettings::default(); // default is ServoPwm; auto-detect should still handle Z-plunge!
+        let bed = BedSettings::default();
+        let (segs, stats) = parse_gcode(nc, &pen, &bed);
+        let draw_count = segs.iter().filter(|s| s.is_draw).count();
+        assert!(draw_count > 10, "Expected curved G02 arc to subdivide into >10 segments, got {draw_count}");
+        // Semicircle (radius 10 => pi*10 ~ 31.42mm) + straight chord 20mm => ~51.42mm
+        assert!((stats.draw_distance_mm - 51.415).abs() < 0.8);
+        let doc = gcode_to_vector_doc(nc, "test.nc", &pen, &bed).expect("nc to vector doc");
+        assert_eq!(doc.polylines.len(), 1);
+    }
+
+    #[test]
+    fn adjust_nc_feed_rate_scales_xy_and_preserves_z_and_comments() {
+        let nc = "(F100 comment untouched)\nG00 X10 Y20 F3000\nG01 Z-1.0 F400\nG01 X20 Y20 F1000 ; F500 note\nG02 X40 Y20 I10 J0 F1200\n";
+        let res = adjust_nc_feed_rate(nc, FeedRateMode::Multiply, 2.0, 4.0, true);
+        assert_eq!(res.draw_modified_count, 2);
+        assert_eq!(res.travel_modified_count, 1);
+        assert!(res.gcode.contains("(F100 comment untouched)"));
+        assert!(res.gcode.contains("G00 X10 Y20 F12000"));
+        assert!(res.gcode.contains("G01 Z-1.0 F400"));
+        assert!(res.gcode.contains("G01 X20 Y20 F2000 ; F500 note"));
+        assert!(res.gcode.contains("G02 X40 Y20 I10 J0 F2400"));
+
+        // Verify uncapped ultra-high exact feed rates work with zero artificial limit!
+        let exact = adjust_nc_feed_rate(nc, FeedRateMode::SetExact, 120_000.0, 250_000.0, false);
+        assert_eq!(exact.draw_modified_count, 3);
+        assert_eq!(exact.travel_modified_count, 1);
+        assert!(exact.gcode.contains("G00 X10 Y20 F250000"));
+        assert!(exact.gcode.contains("G01 X20 Y20 F120000"));
     }
 }

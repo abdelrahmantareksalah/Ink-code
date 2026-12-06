@@ -9,8 +9,10 @@ use crate::studio::types::ShapeStyle;
 use crate::types::{Point2, Polyline, VectorDocument};
 use crate::vectorizer::generate_polygon_hatch;
 
+#[allow(dead_code)]
 static SYSTEM_FONTS: OnceLock<usvg::fontdb::Database> = OnceLock::new();
 
+#[allow(dead_code)]
 fn font_db() -> &'static usvg::fontdb::Database {
     SYSTEM_FONTS.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
@@ -24,6 +26,7 @@ pub struct TextBoxSession {
     pub x: f32,
     pub y: f32,
     pub width: f32,
+    #[allow(dead_code)]
     pub height: f32,
     pub text: String,
     pub font: SketchFont,
@@ -75,6 +78,7 @@ impl TextBoxSession {
     }
 
     /// Rasterize the active MS Paint text box onto the unified artboard.
+    #[allow(dead_code)]
     pub fn commit_to_artboard(
         &self,
         ab: &mut StudioArtboard,
@@ -199,6 +203,7 @@ impl TextBoxSession {
         true
     }
 
+    #[allow(dead_code)]
     fn draw_decorations(&self, ab: &mut StudioArtboard, color: Color32) {
         if !self.underline && !self.strikethrough {
             return;
@@ -272,6 +277,7 @@ pub fn build_vector_text_doc(
     Some(doc)
 }
 
+#[allow(dead_code)]
 fn collect_filled_glyph_polygons(
     group: &usvg::Group,
     ox: f32,

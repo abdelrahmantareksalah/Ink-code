@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use egui::{
     Align2, Color32, FontId, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Ui, Vec2,
 };
@@ -6,7 +8,6 @@ use crate::sketch::SketchFont;
 use crate::studio::text_tool::TextBoxSession;
 use crate::studio::types::{
     ActiveColorSlot, BrushKind, PaintRibbonTab, PaintShape, PaintTool, SelectMode, ShapeStyle,
-    PAINT_PALETTE_ROW1, PAINT_PALETTE_ROW2, PAINT_PALETTE_SHADES_ROW3, SIZE_PRESETS,
 };
 
 // Sleek Ink Code Dark Mode palette (matches Control / G-Code / Settings seamlessly!)
@@ -83,13 +84,6 @@ pub fn draw_paint_ribbon(
 ) -> RibbonActions {
     let mut actions = RibbonActions::default();
 
-    let select_tool = |cur: &mut PaintTool, prev: &mut PaintTool, next: PaintTool| {
-        if *cur != PaintTool::ColorPicker && next == PaintTool::ColorPicker {
-            *prev = *cur;
-        }
-        *cur = next;
-    };
-
     // =========================================================================
     // 1. SLIM DARK-MODE STUDIO SUB-BAR: [Draw] [View] | Undo/Redo/New/Import | Export/Sync/Settings Panel
     // =========================================================================
@@ -158,8 +152,8 @@ pub fn draw_paint_ribbon(
                     actions.clear_canvas = true;
                 }
                 if ui
-                    .small_button("Import Image / SVG")
-                    .on_hover_text("Import a PNG, JPEG, or SVG as an editable object")
+                    .small_button("Import Image / SVG / NC")
+                    .on_hover_text("Import a PNG, JPEG, SVG, or NC/G-Code file as an editable object")
                     .clicked()
                 {
                     actions.paste_from_file = true;

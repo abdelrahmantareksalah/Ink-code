@@ -77,6 +77,7 @@ impl SketchFont {
     }
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SketchShape {
     Rectangle,
@@ -89,6 +90,7 @@ pub enum SketchShape {
     Arrow,
 }
 
+#[allow(dead_code)]
 impl SketchShape {
     pub const ALL: [SketchShape; 8] = [
         SketchShape::Rectangle,

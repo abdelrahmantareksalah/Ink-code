@@ -185,6 +185,57 @@ impl StudioObject {
         })
     }
 
+    /// Import an `.nc` / `.ngc` / `.gcode` / `.tap` / `.cnc` toolpath file as an editable vector object on the Studio canvas!
+    pub fn from_nc_path(
+        id: u64,
+        path: &Path,
+        pen: &crate::types::PenSettings,
+        bed: &crate::types::BedSettings,
+        art_w: u32,
+        art_h: u32,
+    ) -> Result<Self, String> {
+        let gcode = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read NC file: {e}"))?;
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("toolpath.nc")
+            .to_string();
+        let vector_doc = crate::gcode::gcode_to_vector_doc(&gcode, &name, pen, bed)?;
+
+        let (sw, sh) = if let Some((bmin, bmax)) = vector_doc.bounds() {
+            ((bmax.x - bmin.x).max(1.0) as f32, (bmax.y - bmin.y).max(1.0) as f32)
+        } else {
+            (200.0, 200.0)
+        };
+        let scale = ((art_w as f32 * 0.65) / sw).min((art_h as f32 * 0.65) / sh);
+        let w = (sw * scale).max(24.0);
+        let h = (sh * scale).max(24.0);
+        let x = ((art_w as f32 - w) * 0.5).max(0.0);
+        let y = ((art_h as f32 - h) * 0.5).max(0.0);
+
+        Ok(Self {
+            id,
+            name,
+            visible: true,
+            x,
+            y,
+            width: w,
+            height: h,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            lock_aspect: true,
+            kind: StudioObjectKind::SvgVector {
+                source_path: None,
+                quality: pen.quality,
+                fill_shapes: false,
+                hatch_spacing_mm: pen.pen_tip_mm.max(0.4),
+            },
+            vector_doc,
+        })
+    }
+
     pub fn from_shape_session(
         id: u64,
         session: &ActiveShapeSession,
@@ -258,7 +309,13 @@ impl StudioObject {
     pub fn badge(&self) -> &'static str {
         match &self.kind {
             StudioObjectKind::RasterImage { .. } => "IMG",
-            StudioObjectKind::SvgVector { .. } => "SVG",
+            StudioObjectKind::SvgVector { source_path, .. } => {
+                if source_path.is_some() {
+                    "SVG"
+                } else {
+                    "NC"
+                }
+            }
             StudioObjectKind::VectorShape { .. } => "SHP",
             StudioObjectKind::VectorText { .. } => "TXT",
         }
@@ -785,34 +842,43 @@ pub fn draw_object_inspector(
                     });
                 }
                 StudioObjectKind::SvgVector {
+                    source_path,
                     quality,
                     fill_shapes,
                     hatch_spacing_mm,
-                    ..
                 } => {
                     let mut changed = false;
-                    ui.horizontal(|ui| {
-                        ui.label("SVG Quality:");
-                        egui::ComboBox::from_id_salt("obj_svg_qual")
-                            .selected_text(quality.label())
-                            .show_ui(ui, |ui| {
-                                for q in VectorQuality::ALL {
-                                    changed |=
-                                        ui.selectable_value(quality, q, q.label()).changed();
-                                }
-                            });
-                    });
-                    changed |= ui
-                        .checkbox(fill_shapes, "Hatch-Fill Closed Shapes")
-                        .changed();
-                    if *fill_shapes {
+                    if source_path.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.label("SVG Quality:");
+                            egui::ComboBox::from_id_salt("obj_svg_qual")
+                                .selected_text(quality.label())
+                                .show_ui(ui, |ui| {
+                                    for q in VectorQuality::ALL {
+                                        changed |=
+                                            ui.selectable_value(quality, q, q.label()).changed();
+                                    }
+                                });
+                        });
                         changed |= ui
-                            .add(
-                                egui::Slider::new(hatch_spacing_mm, 0.2..=6.0)
-                                    .text("Hatch Spacing")
-                                    .suffix(" mm"),
-                            )
+                            .checkbox(fill_shapes, "Hatch-Fill Closed Shapes")
                             .changed();
+                        if *fill_shapes {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(hatch_spacing_mm, 0.2..=6.0)
+                                        .text("Hatch Spacing")
+                                        .suffix(" mm"),
+                                )
+                                .changed();
+                        }
+                    } else {
+                        ui.label(
+                            RichText::new("NC / G-Code Vector Toolpath")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(130, 195, 250)),
+                        );
                     }
                     ui.label(
                         RichText::new(format!("{path_count} paths | {doc_pts} pts"))

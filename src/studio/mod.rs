@@ -247,6 +247,33 @@ impl StudioState {
         Ok(name)
     }
 
+    /// Import an `.nc` / `.ngc` / `.gcode` / `.tap` / `.cnc` file as an editable vector object in Studio!
+    pub fn add_nc_object(
+        &mut self,
+        path: &Path,
+        pen: &crate::types::PenSettings,
+        bed: &BedSettings,
+    ) -> Result<String, String> {
+        self.commit_all_overlays();
+        let id = self.next_object_id;
+        self.next_object_id += 1;
+        let obj = StudioObject::from_nc_path(
+            id,
+            path,
+            pen,
+            bed,
+            self.artboard.width_px,
+            self.artboard.height_px,
+        )?;
+        let name = obj.name.clone();
+        self.objects.push(obj);
+        self.selected_object = Some(self.objects.len() - 1);
+        self.tool = PaintTool::Select;
+        self.show_plotter_preview = true;
+        self.live_plotter_tex.mark_dirty();
+        Ok(name)
+    }
+
     /// Combine the chunk-rendered Paint artboard + all visible smart Image/SVG objects into ONE VectorDocument!
     pub fn assemble_combined_vector_doc(&self, name: &str) -> VectorDocument {
         let mut doc = self.chunk_renderer.assemble_vector_doc(name);

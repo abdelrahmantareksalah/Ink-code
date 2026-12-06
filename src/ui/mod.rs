@@ -9,7 +9,8 @@ use std::time::Instant;
 use egui::{Color32, Context, RichText, ScrollArea, TextEdit};
 
 use crate::gcode::{
-    generate_frame_commands, generate_gcode, parse_gcode, transform_vector_to_bed,
+    adjust_nc_feed_rate, generate_frame_commands, generate_gcode, parse_gcode,
+    transform_vector_to_bed, FeedRateMode,
 };
 use crate::grbl::{GrblController, MachineStatus};
 use crate::music::{generate_music_gcode, MusicSettings};
@@ -83,6 +84,16 @@ pub struct PlotterApp {
     music: MusicSettings,
     canvas: BedCanvasState,
     status_toast: Option<(String, bool, Instant)>,
+
+    // Simple NC Feed Rate Booster tool (separate Drawing & Travel, uncapped!)
+    feed_tool_open: bool,
+    feed_tool_mode: FeedRateMode,
+    feed_tool_draw_mult: f64,
+    feed_tool_travel_mult: f64,
+    feed_tool_draw_exact: f64,
+    feed_tool_travel_exact: f64,
+    feed_tool_skip_z: bool,
+    feed_tool_status: String,
 }
 
 impl PlotterApp {
@@ -143,6 +154,14 @@ impl PlotterApp {
             music: MusicSettings::default(),
             canvas: BedCanvasState::default(),
             status_toast: None,
+            feed_tool_open: false,
+            feed_tool_mode: FeedRateMode::Multiply,
+            feed_tool_draw_mult: 1.5,
+            feed_tool_travel_mult: 2.0,
+            feed_tool_draw_exact: 3000.0,
+            feed_tool_travel_exact: 8000.0,
+            feed_tool_skip_z: true,
+            feed_tool_status: String::new(),
         }
     }
 
@@ -269,11 +288,17 @@ impl PlotterApp {
 
     fn paste_file_into_studio(&mut self, ctx: &Context) {
         let file = rfd::FileDialog::new()
-            .set_title("Import Image or SVG into Studio")
+            .set_title("Import Image, SVG, or NC into Studio")
             .add_filter(
-                "Images & Vector",
-                &["png", "jpg", "jpeg", "bmp", "webp", "gif", "svg"],
+                "Images, Vector & NC",
+                &[
+                    "png", "jpg", "jpeg", "bmp", "webp", "gif", "svg", "nc", "ngc", "gcode", "gc",
+                    "tap", "cnc",
+                ],
             )
+            .add_filter("NC / G-Code", &["nc", "ngc", "gcode", "gc", "tap", "cnc"])
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"])
+            .add_filter("SVG Vector", &["svg"])
             .pick_file();
 
         if let Some(path) = file {
@@ -288,11 +313,14 @@ impl PlotterApp {
             .unwrap_or("")
             .to_lowercase();
 
-        let res = if ext == "svg" {
-            self.studio
-                .add_svg_object(&path, self.pen.quality, self.pen.pen_tip_mm)
-        } else {
-            self.studio.add_raster_object(ctx, &path)
+        let res = match ext.as_str() {
+            "svg" => self
+                .studio
+                .add_svg_object(&path, self.pen.quality, self.pen.pen_tip_mm),
+            "nc" | "ngc" | "gcode" | "gc" | "tap" | "cnc" => {
+                self.studio.add_nc_object(&path, &self.pen, &self.bed)
+            }
+            _ => self.studio.add_raster_object(ctx, &path),
         };
 
         match res {
@@ -311,32 +339,39 @@ impl PlotterApp {
 
     fn open_gcode_dialog(&mut self) {
         let file = rfd::FileDialog::new()
-            .set_title("Open G-Code File")
-            .add_filter("G-Code", &["gcode", "nc", "gc", "ngc", "tap", "txt"])
+            .set_title("Open NC / G-Code File")
+            .add_filter(
+                "NC / G-Code",
+                &["nc", "gcode", "ngc", "gc", "tap", "cnc", "txt"],
+            )
             .pick_file();
         if let Some(path) = file {
-            match fs::read_to_string(&path) {
-                Ok(text) => {
-                    self.loaded_file_label = path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("job.gcode")
-                        .to_string();
-                    self.gcode_text = text;
-                    self.manual_gcode_mode = true;
-                    self.gcode_dirty = false;
-                    let (segs, stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
-                    self.segments = segs;
-                    self.stats = stats;
-                    self.workspace = Workspace::Gcode;
-                    self.code_view_mode = CodeViewMode::Gcode;
-                    self.set_toast(
-                        format!("Loaded G-Code '{}'", self.loaded_file_label),
-                        false,
-                    );
-                }
-                Err(e) => self.set_toast(format!("Failed to open G-Code: {e}"), true),
+            self.load_gcode_or_nc_path(&path);
+        }
+    }
+
+    fn load_gcode_or_nc_path(&mut self, path: &PathBuf) {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                self.loaded_file_label = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("job.nc")
+                    .to_string();
+                self.gcode_text = text;
+                self.manual_gcode_mode = true;
+                self.gcode_dirty = false;
+                let (segs, stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
+                self.segments = segs;
+                self.stats = stats;
+                self.workspace = Workspace::Gcode;
+                self.code_view_mode = CodeViewMode::Gcode;
+                self.set_toast(
+                    format!("Loaded '{}'", self.loaded_file_label),
+                    false,
+                );
             }
+            Err(e) => self.set_toast(format!("Failed to open NC / G-Code: {e}"), true),
         }
     }
 
@@ -365,27 +400,33 @@ impl PlotterApp {
         }
     }
 
-    fn save_gcode_dialog(&mut self) {
+    fn save_gcode_dialog(&mut self, default_ext: &str) {
         if self.gcode_text.trim().is_empty() {
-            self.set_toast("No G-Code generated to save.", true);
+            self.set_toast("No G-Code / NC generated to save.", true);
             return;
         }
-        let default_name = format!(
-            "{}.gcode",
-            self.loaded_file_label
-                .rsplit_once('.')
-                .map(|(stem, _)| stem)
-                .unwrap_or("plotter_job")
-        );
-        if let Some(path) = rfd::FileDialog::new()
-            .set_title("Save Ink Code G-Code")
-            .set_file_name(&default_name)
-            .add_filter("G-Code", &["gcode", "nc"])
-            .save_file()
-        {
+        let stem = self
+            .loaded_file_label
+            .rsplit_once('.')
+            .map(|(s, _)| s)
+            .unwrap_or("plotter_job");
+        let default_name = format!("{stem}.{default_ext}");
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(format!("Save Ink Code (.{default_ext})"))
+            .set_file_name(&default_name);
+        dialog = if default_ext == "nc" {
+            dialog
+                .add_filter("NC Program (*.nc)", &["nc", "ngc", "tap", "cnc"])
+                .add_filter("G-Code (*.gcode)", &["gcode", "gc"])
+        } else {
+            dialog
+                .add_filter("G-Code (*.gcode)", &["gcode", "gc"])
+                .add_filter("NC Program (*.nc)", &["nc", "ngc", "tap", "cnc"])
+        };
+        if let Some(path) = dialog.save_file() {
             match fs::write(&path, &self.gcode_text) {
-                Ok(()) => self.set_toast(format!("Saved G-Code to {}", path.display()), false),
-                Err(e) => self.set_toast(format!("Failed to save G-Code: {e}"), true),
+                Ok(()) => self.set_toast(format!("Saved to {}", path.display()), false),
+                Err(e) => self.set_toast(format!("Failed to save file: {e}"), true),
             }
         }
     }
@@ -564,19 +605,11 @@ impl eframe::App for PlotterApp {
                 "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" | "svg" => {
                     self.import_path_into_studio(ctx, path);
                 }
-                "gcode" | "nc" | "gc" | "ngc" => {
-                    if let Ok(text) = fs::read_to_string(&path) {
-                        self.loaded_file_label = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("job.gcode")
-                            .to_string();
-                        self.gcode_text = text;
-                        self.manual_gcode_mode = true;
-                        let (segs, stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
-                        self.segments = segs;
-                        self.stats = stats;
-                        self.workspace = Workspace::Gcode;
+                "gcode" | "nc" | "gc" | "ngc" | "tap" | "cnc" => {
+                    if self.workspace == Workspace::Studio {
+                        self.import_path_into_studio(ctx, path);
+                    } else {
+                        self.load_gcode_or_nc_path(&path);
                     }
                 }
                 _ => {}
@@ -589,11 +622,11 @@ impl eframe::App for PlotterApp {
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
                 ui.menu_button("File", |ui| {
-                    if ui.button("Import Image / SVG into Studio...").clicked() {
+                    if ui.button("Import Image / SVG / NC into Studio...").clicked() {
                         self.paste_file_into_studio(ctx);
                         ui.close_menu();
                     }
-                    if ui.button("Open G-Code (.gcode / .nc)...").clicked() {
+                    if ui.button("Open NC / G-Code (.nc / .gcode)...").clicked() {
                         self.open_gcode_dialog();
                         ui.close_menu();
                     }
@@ -602,8 +635,17 @@ impl eframe::App for PlotterApp {
                         self.export_svg_dialog();
                         ui.close_menu();
                     }
+                    if ui.button("Save NC (.nc)...").clicked() {
+                        self.save_gcode_dialog("nc");
+                        ui.close_menu();
+                    }
                     if ui.button("Save G-Code (.gcode)...").clicked() {
-                        self.save_gcode_dialog();
+                        self.save_gcode_dialog("gcode");
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui.button("NC Feed Rate Tool...").clicked() {
+                        self.feed_tool_open = true;
                         ui.close_menu();
                     }
                     ui.separator();
@@ -1258,8 +1300,17 @@ impl eframe::App for PlotterApp {
                             {
                                 self.rebuild_gcode_from_studio_vector();
                             }
+                            if icon_button(ui, Icon::Sliders, "Feed Rate")
+                                .on_hover_text("Boost or set the feed rate (F...) of .nc / G-Code files")
+                                .clicked()
+                            {
+                                self.feed_tool_open = true;
+                            }
+                            if icon_button(ui, Icon::Save, "Save .nc").clicked() {
+                                self.save_gcode_dialog("nc");
+                            }
                             if icon_button(ui, Icon::Save, "Save .gcode").clicked() {
-                                self.save_gcode_dialog();
+                                self.save_gcode_dialog("gcode");
                             }
                             if icon_button(ui, Icon::Copy, "Copy").clicked() {
                                 ui.ctx().copy_text(self.gcode_text.clone());
@@ -1330,5 +1381,329 @@ impl eframe::App for PlotterApp {
                 }
             }
         });
+
+        // ============================================================
+        // 5. SIMPLE NC FEED RATE BOOSTER TOOL WINDOW
+        // ============================================================
+        if self.feed_tool_open {
+            let mut open = self.feed_tool_open;
+            let mut apply_current = false;
+            let mut boost_disk_files = false;
+
+            egui::Window::new("NC Feed Rate Tool")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .default_width(340.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new("Increase or set the cutting/drawing feed rate (F...) in .nc / G-Code files.")
+                            .small()
+                            .color(Color32::from_rgb(165, 182, 200)),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(
+                            &mut self.feed_tool_mode,
+                            FeedRateMode::Multiply,
+                            "Multiply (e.g. 2x)",
+                        );
+                        ui.selectable_value(
+                            &mut self.feed_tool_mode,
+                            FeedRateMode::SetExact,
+                            "Set Exact (mm/min)",
+                        );
+                    });
+
+                    ui.add_space(6.0);
+                    match self.feed_tool_mode {
+                        FeedRateMode::Multiply => {
+                            ui.label(
+                                RichText::new("Drawing Feed (G1 / G2 / G3)")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(130, 195, 248)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.feed_tool_draw_mult)
+                                        .range(0.01..=f64::MAX)
+                                        .speed(0.05)
+                                        .suffix("x")
+                                        .fixed_decimals(2),
+                                );
+                                for m in [1.25_f64, 1.5, 2.0, 3.0, 5.0] {
+                                    if ui
+                                        .selectable_label(
+                                            (self.feed_tool_draw_mult - m).abs() < 0.01,
+                                            format!("{m}x"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.feed_tool_draw_mult = m;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Travel Feed (G0 Rapid)")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(245, 185, 85)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.feed_tool_travel_mult)
+                                        .range(0.01..=f64::MAX)
+                                        .speed(0.05)
+                                        .suffix("x")
+                                        .fixed_decimals(2),
+                                );
+                                for m in [1.5_f64, 2.0, 3.0, 5.0, 10.0] {
+                                    if ui
+                                        .selectable_label(
+                                            (self.feed_tool_travel_mult - m).abs() < 0.01,
+                                            format!("{m}x"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.feed_tool_travel_mult = m;
+                                    }
+                                }
+                            });
+                        }
+                        FeedRateMode::SetExact => {
+                            ui.label(
+                                RichText::new("Drawing Feed (G1 / G2 / G3) — No limit")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(130, 195, 248)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.feed_tool_draw_exact)
+                                        .range(1.0..=f64::MAX)
+                                        .speed(100.0)
+                                        .suffix(" mm/min"),
+                                );
+                                for f in [2000.0_f64, 4000.0, 8000.0, 15000.0] {
+                                    if ui
+                                        .selectable_label(
+                                            (self.feed_tool_draw_exact - f).abs() < 1.0,
+                                            format!("{f:.0}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.feed_tool_draw_exact = f;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(4.0);
+                            ui.label(
+                                RichText::new("Travel Feed (G0 Rapid) — No limit")
+                                    .small()
+                                    .strong()
+                                    .color(Color32::from_rgb(245, 185, 85)),
+                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut self.feed_tool_travel_exact)
+                                        .range(1.0..=f64::MAX)
+                                        .speed(100.0)
+                                        .suffix(" mm/min"),
+                                );
+                                for f in [4000.0_f64, 8000.0, 15000.0, 30000.0] {
+                                    if ui
+                                        .selectable_label(
+                                            (self.feed_tool_travel_exact - f).abs() < 1.0,
+                                            format!("{f:.0}"),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.feed_tool_travel_exact = f;
+                                    }
+                                }
+                            });
+                        }
+                    }
+
+                    ui.add_space(4.0);
+                    ui.checkbox(
+                        &mut self.feed_tool_skip_z,
+                        "Keep Z-only plunge feed unchanged (safer)",
+                    );
+
+                    ui.separator();
+
+                    let has_editor_code = !self.gcode_text.trim().is_empty();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                has_editor_code,
+                                egui::Button::new(RichText::new("Apply to Open NC / G-Code").strong()),
+                            )
+                            .clicked()
+                        {
+                            apply_current = true;
+                        }
+                        if ui
+                            .button(RichText::new("Boost .nc File(s)...").strong())
+                            .on_hover_text("Select one or more .nc / .gcode files on disk to boost and save")
+                            .clicked()
+                        {
+                            boost_disk_files = true;
+                        }
+                    });
+
+                    if !self.feed_tool_status.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(&self.feed_tool_status)
+                                .small()
+                                .color(Color32::from_rgb(75, 215, 165)),
+                        );
+                    }
+                });
+
+            self.feed_tool_open = open;
+
+            let (draw_param, travel_param) = match self.feed_tool_mode {
+                FeedRateMode::Multiply => (self.feed_tool_draw_mult, self.feed_tool_travel_mult),
+                FeedRateMode::SetExact => (self.feed_tool_draw_exact, self.feed_tool_travel_exact),
+            };
+
+            if apply_current {
+                let res = adjust_nc_feed_rate(
+                    &self.gcode_text,
+                    self.feed_tool_mode,
+                    draw_param,
+                    travel_param,
+                    self.feed_tool_skip_z,
+                );
+                if res.total_modified_count == 0 {
+                    self.feed_tool_status =
+                        "No F-rate commands found (use 'Set Exact' to insert them).".to_string();
+                } else {
+                    self.gcode_text = res.gcode;
+                    self.manual_gcode_mode = true;
+                    self.gcode_dirty = false;
+                    let (segs, stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
+                    self.segments = segs;
+                    self.stats = stats;
+                    let msg = format!(
+                        "Updated {} draw + {} travel F-rates — Est: {}",
+                        res.draw_modified_count,
+                        res.travel_modified_count,
+                        self.stats.formatted_time()
+                    );
+                    self.feed_tool_status = msg.clone();
+                    self.set_toast(msg, false);
+                }
+            }
+
+            if boost_disk_files {
+                if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("Select .nc / G-Code File(s) to Boost Feed Rate")
+                    .add_filter("NC / G-Code", &["nc", "ngc", "gcode", "gc", "tap", "cnc"])
+                    .pick_files()
+                {
+                    if paths.len() == 1 {
+                        let src = &paths[0];
+                        match fs::read_to_string(src) {
+                            Ok(text) => {
+                                let res = adjust_nc_feed_rate(
+                                    &text,
+                                    self.feed_tool_mode,
+                                    draw_param,
+                                    travel_param,
+                                    self.feed_tool_skip_z,
+                                );
+                                let stem = src
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("job");
+                                let ext = src
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("nc");
+                                let default_out = format!("{stem}_fast.{ext}");
+                                let mut save_dlg = rfd::FileDialog::new()
+                                    .set_title("Save Boosted .nc File")
+                                    .set_file_name(&default_out)
+                                    .add_filter("NC / G-Code", &["nc", "gcode", "ngc", "tap"]);
+                                if let Some(parent) = src.parent() {
+                                    save_dlg = save_dlg.set_directory(parent);
+                                }
+                                if let Some(out_path) = save_dlg.save_file() {
+                                    match fs::write(&out_path, &res.gcode) {
+                                        Ok(()) => {
+                                            let msg = format!(
+                                                "Saved '{}' ({} draw + {} travel F-rates)",
+                                                out_path
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or("output.nc"),
+                                                res.draw_modified_count,
+                                                res.travel_modified_count
+                                            );
+                                            self.feed_tool_status = msg.clone();
+                                            self.set_toast(msg, false);
+                                        }
+                                        Err(e) => {
+                                            let msg = format!("Failed to write file: {e}");
+                                            self.feed_tool_status = msg.clone();
+                                            self.set_toast(msg, true);
+                                        }
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                let msg = format!("Failed to read file: {e}");
+                                self.feed_tool_status = msg.clone();
+                                self.set_toast(msg, true);
+                            }
+                        }
+                    } else if !paths.is_empty() {
+                        let mut ok_files = 0usize;
+                        let mut total_draw = 0usize;
+                        let mut total_travel = 0usize;
+                        for src in &paths {
+                            if let Ok(text) = fs::read_to_string(src) {
+                                let res = adjust_nc_feed_rate(
+                                    &text,
+                                    self.feed_tool_mode,
+                                    draw_param,
+                                    travel_param,
+                                    self.feed_tool_skip_z,
+                                );
+                                let stem = src
+                                    .file_stem()
+                                    .and_then(|s| s.to_str())
+                                    .unwrap_or("job");
+                                let ext = src
+                                    .extension()
+                                    .and_then(|e| e.to_str())
+                                    .unwrap_or("nc");
+                                let out_path = src.with_file_name(format!("{stem}_fast.{ext}"));
+                                if fs::write(&out_path, &res.gcode).is_ok() {
+                                    ok_files += 1;
+                                    total_draw += res.draw_modified_count;
+                                    total_travel += res.travel_modified_count;
+                                }
+                            }
+                        }
+                        let msg = format!(
+                            "Batch boosted {ok_files}/{} files ({total_draw} draw + {total_travel} travel F-rates)",
+                            paths.len()
+                        );
+                        self.feed_tool_status = msg.clone();
+                        self.set_toast(msg, false);
+                    }
+                }
+            }
+        }
     }
 }

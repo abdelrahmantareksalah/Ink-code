@@ -1,7 +1,7 @@
 use egui::{Color32, RichText, ScrollArea, TextEdit, Ui, Vec2};
 
 use crate::grbl::{GrblController, GrblSharedState, LogDirection, MachineStatus};
-use crate::music::{MusicAxis, MusicSettings, SONG_PRESETS};
+use crate::music::{AI_SONG_PROMPT_TEMPLATE, MusicAxis, MusicSettings, SONG_PRESETS};
 use crate::persistence::PlotterProfile;
 use crate::types::{BedSettings, PenMechanism, PenSettings, VectorQuality};
 use crate::ui::icons::{icon_button, icon_button_sized, tip_icon, Icon};
@@ -324,8 +324,8 @@ pub fn draw_grbl_control_panel(
                 ui.label("Jog Speed:");
                 ui.add(
                     egui::DragValue::new(jog_feed)
-                        .range(100..=6000)
-                        .speed(25.0)
+                        .range(1..=u32::MAX)
+                        .speed(50.0)
                         .suffix(" mm/min"),
                 );
             });
@@ -560,8 +560,8 @@ pub fn draw_machine_setup_panel(
             dirty |= ui
                 .add(
                     egui::DragValue::new(&mut pen.feed_rate)
-                        .range(100..=10000)
-                        .speed(25.0)
+                        .range(1..=u32::MAX)
+                        .speed(50.0)
                         .suffix(" mm/m"),
                 )
                 .changed();
@@ -569,8 +569,8 @@ pub fn draw_machine_setup_panel(
             dirty |= ui
                 .add(
                     egui::DragValue::new(&mut pen.travel_rate)
-                        .range(200..=12000)
-                        .speed(25.0)
+                        .range(1..=u32::MAX)
+                        .speed(50.0)
                         .suffix(" mm/m"),
                 )
                 .changed();
@@ -700,18 +700,108 @@ pub fn draw_machine_setup_panel(
                 .show(ui, |ui| {
                     ui.add(
                         TextEdit::multiline(&mut music.notes_text)
-                            .desired_rows(2)
+                            .desired_rows(3)
                             .desired_width(f32::INFINITY)
-                            .hint_text("C4 D4 E4 F4 G4:2 R:1 ..."),
+                            .hint_text("BPM=130 | C#4:0.5 R:0.5 Eb4:1 F#4:2 | R:250ms ..."),
                     );
+                    let push_token = |buf: &mut String, tok: &str| {
+                        if !buf.is_empty() && !buf.ends_with(|c: char| c.is_whitespace()) {
+                            buf.push(' ');
+                        }
+                        buf.push_str(tok);
+                    };
+                    let fmt_timed = |name: &str, beats: f64| -> String {
+                        if (beats - 1.0).abs() < 1e-6 {
+                            name.to_string()
+                        } else if (beats - beats.round()).abs() < 1e-6 {
+                            format!("{name}:{}", beats.round() as i32)
+                        } else {
+                            format!("{name}:{beats}")
+                        }
+                    };
                     ui.horizontal_wrapped(|ui| {
-                        for &note in &["C4", "D4", "E4", "F4", "G4", "A4", "B4", "C5", "R"] {
-                            if ui.small_button(note).clicked() {
-                                if !music.notes_text.is_empty() && !music.notes_text.ends_with(' ') {
-                                    music.notes_text.push(' ');
-                                }
-                                music.notes_text.push_str(note);
+                        ui.label(RichText::new("Oct:").small());
+                        for oct in 2..=6 {
+                            ui.selectable_value(&mut music.pad_octave, oct, format!("{oct}"));
+                        }
+                        ui.separator();
+                        ui.selectable_value(&mut music.pad_use_flats, false, "#");
+                        ui.selectable_value(&mut music.pad_use_flats, true, "b");
+                    });
+                    // Timing selector for pad notes
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Len:").small());
+                        for &(beats, lbl, tip) in &[
+                            (0.25, "0.25", "16th note (0.25 beats)"),
+                            (0.5, "0.5", "8th note (0.5 beats)"),
+                            (1.0, "1", "Quarter note (1 beat)"),
+                            (1.5, "1.5", "Dotted quarter (1.5 beats)"),
+                            (2.0, "2", "Half note (2 beats)"),
+                            (4.0, "4", "Whole note (4 beats)"),
+                        ] {
+                            let selected = (music.pad_beats - beats).abs() < 1e-6;
+                            if ui.selectable_label(selected, lbl).on_hover_text(tip).clicked() {
+                                music.pad_beats = beats;
                             }
+                        }
+                    });
+                    // Black keys (Sharps / Flats)
+                    let black_keys: [&str; 5] = if music.pad_use_flats {
+                        ["Db", "Eb", "Gb", "Ab", "Bb"]
+                    } else {
+                        ["C#", "D#", "F#", "G#", "A#"]
+                    };
+                    let oct = music.pad_octave;
+                    let pad_beats = music.pad_beats;
+                    ui.horizontal_wrapped(|ui| {
+                        for &k in &black_keys {
+                            let label = format!("{k}{oct}");
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new(&label)
+                                            .small()
+                                            .color(Color32::from_rgb(245, 200, 100)),
+                                    )
+                                    .fill(Color32::from_rgb(26, 32, 42)),
+                                )
+                                .clicked()
+                            {
+                                let tok = fmt_timed(&label, pad_beats);
+                                push_token(&mut music.notes_text, &tok);
+                            }
+                        }
+                    });
+                    // White keys (Naturals)
+                    ui.horizontal_wrapped(|ui| {
+                        for &k in &["C", "D", "E", "F", "G", "A", "B"] {
+                            let label = format!("{k}{oct}");
+                            if ui.small_button(&label).clicked() {
+                                let tok = fmt_timed(&label, pad_beats);
+                                push_token(&mut music.notes_text, &tok);
+                            }
+                        }
+                    });
+                    // Empty Notes (Rests / Silence) & Bar / Clear
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(RichText::new("Empty:").small());
+                        for &(tok, tip) in &[
+                            ("R:0.25", "Empty note / rest (16th, 0.25 beats)"),
+                            ("R:0.5", "Empty note / rest (8th, 0.5 beats)"),
+                            ("R:1", "Empty note / rest (quarter, 1 beat)"),
+                            ("R:2", "Empty note / rest (half, 2 beats)"),
+                            ("R:4", "Empty note / rest (whole, 4 beats)"),
+                        ] {
+                            if ui.small_button(tok).on_hover_text(tip).clicked() {
+                                push_token(&mut music.notes_text, tok);
+                            }
+                        }
+                        if ui
+                            .small_button("|")
+                            .on_hover_text("Insert bar/measure divider")
+                            .clicked()
+                        {
+                            push_token(&mut music.notes_text, "|");
                         }
                         if ui.small_button("Clear").clicked() {
                             music.notes_text.clear();
@@ -747,7 +837,7 @@ pub fn draw_machine_setup_panel(
                                 }
                             });
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .add_enabled_ui(
                                 state.connected
@@ -772,6 +862,52 @@ pub fn draw_machine_setup_panel(
                         if icon_button(ui, Icon::FolderOpen, "Load .txt").clicked() {
                             actions.load_music_txt = true;
                         }
+                        if ui
+                            .button(
+                                RichText::new("Copy AI Prompt")
+                                    .color(Color32::from_rgb(130, 215, 255)),
+                            )
+                            .on_hover_text(
+                                "Copy the AI Song Prompt Template to clipboard — paste into any AI and replace [SONG NAME]",
+                            )
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(AI_SONG_PROMPT_TEMPLATE.to_string());
+                        }
+                    });
+                    ui.add_space(4.0);
+                    egui::CollapsingHeader::new(
+                        RichText::new("AI Prompt & Timing Guide")
+                            .small()
+                            .color(Color32::from_rgb(150, 210, 255)),
+                    )
+                    .id_salt("music_ai_prompt_guide")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                "Empty notes: R, P, REST, PAUSE, -, _, ., 0\n\
+                                 Timing: :0.25 :0.5 :1 :1.5 :2 :4  |  Fractions: :1/2 :3/4 :1/3\n\
+                                 Shorthand: :w :h :q :e :s :t (dotted: :h. :q. :e.)  |  Exact: :250ms :0.5s\n\
+                                 Inline: BPM=140  GAP=25  LEGATO  STACCATO  | (bars)  ~ (smooth tie)",
+                            )
+                            .small()
+                            .color(Color32::from_rgb(175, 195, 215)),
+                        );
+                        ui.add_space(3.0);
+                        if ui
+                            .small_button("Copy Template to Clipboard")
+                            .clicked()
+                        {
+                            ui.ctx().copy_text(AI_SONG_PROMPT_TEMPLATE.to_string());
+                        }
+                        let mut preview = AI_SONG_PROMPT_TEMPLATE;
+                        ui.add(
+                            TextEdit::multiline(&mut preview)
+                                .desired_rows(7)
+                                .desired_width(f32::INFINITY)
+                                .font(egui::TextStyle::Monospace),
+                        );
                     });
                 });
         });
