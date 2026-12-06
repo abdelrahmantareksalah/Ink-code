@@ -203,631 +203,117 @@ pub fn draw_paint_ribbon(
         });
 
     // =========================================================================
-    // 2. COMPACT HORIZONTALLY SCROLLABLE STUDIO RIBBON
+    // 2. SLIM INKSCAPE-STYLE CONTEXTUAL TOOL CONTROLS BAR (NO BLOATED RIBBON!)
     // =========================================================================
+    let _ = (
+        ribbon_tab,
+        previous_tool,
+        select_mode,
+        transparent_selection,
+        has_selection,
+        has_clipboard,
+        outline_style,
+        active_slot,
+        color1,
+        color2,
+        can_undo,
+        can_redo,
+    );
     egui::Frame::new()
         .fill(STUDIO_RIBBON_BG)
         .stroke(Stroke::new(1.0_f32, STUDIO_BORDER))
-        .inner_margin(egui::Margin::symmetric(5, 3))
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt("studio_ribbon_hscroll")
-                .auto_shrink([false, true])
-                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysVisible)
-                .show(ui, |ui| match *ribbon_tab {
-                    PaintRibbonTab::Home => {
-                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 1.0);
-                        ui.horizontal(|ui| {
-                            // --- 1. CLIPBOARD ---
-                            ribbon_group(ui, "Clipboard", |ui| {
-                                ui.horizontal(|ui| {
-                                    let pid = ui.make_persistent_id("studio_paste_popup");
-                                    let presp = studio_tall_btn(
-                                        ui,
-                                        38.0,
-                                        "Paste",
-                                        true,
-                                        false,
-                                        "Paste from clipboard or import PNG/JPG/SVG",
-                                        draw_paste_icon,
-                                    );
-                                    if presp.clicked() {
-                                        ui.memory_mut(|m| m.toggle_popup(pid));
-                                    }
-                                    egui::popup::popup_below_widget(
-                                        ui,
-                                        pid,
-                                        &presp,
-                                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                                        |ui| {
-                                            ui.set_min_width(180.0);
-                                            if ui
-                                                .add_enabled(
-                                                    has_clipboard,
-                                                    egui::Button::new("Paste (Ctrl+V)"),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.paste_clipboard = true;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                            if ui.button("Paste from file (PNG/JPG/SVG)...").clicked() {
-                                                actions.paste_from_file = true;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                        },
-                                    );
+            ui.horizontal_wrapped(|ui| {
+                // Always-visible Cursor pill
+                if ui
+                    .selectable_label(
+                        *tool == PaintTool::Select,
+                        RichText::new("Cursor (S)").strong().size(11.5),
+                    )
+                    .on_hover_text("Select, move, resize & rotate shapes, text, and images (Shortcut: S)")
+                    .clicked()
+                {
+                    *tool = PaintTool::Select;
+                }
+                ui.separator();
 
-                                    ui.vertical(|ui| {
-                                        ui.add_space(2.0);
-                                        if studio_row_btn(
-                                            ui,
-                                            46.0,
-                                            "Cut",
-                                            false,
-                                            has_selection,
-                                            "Cut selection (Ctrl+X)",
-                                            draw_cut_glyph,
-                                        ) {
-                                            actions.cut_selection = true;
-                                        }
-                                        ui.add_space(2.0);
-                                        if studio_row_btn(
-                                            ui,
-                                            46.0,
-                                            "Copy",
-                                            false,
-                                            has_selection,
-                                            "Copy selection (Ctrl+C)",
-                                            draw_copy_glyph,
-                                        ) {
-                                            actions.copy_selection = true;
-                                        }
-                                    });
-                                });
-                            });
-
-                            ribbon_divider(ui);
-
-                            // --- 2. TRANSFORM ---
-                            ribbon_group(ui, "Transform", |ui| {
-                                ui.horizontal(|ui| {
-                                    let sid = ui.make_persistent_id("studio_select_popup");
-                                    let sresp = studio_tall_btn(
-                                        ui,
-                                        38.0,
-                                        "Select",
-                                        true,
-                                        *tool == PaintTool::Select,
-                                        "Select rectangular or free-form lasso region (also clicks Images/SVGs)",
-                                        draw_select_icon,
-                                    );
-                                    if sresp.clicked() {
-                                        if *tool == PaintTool::Select {
-                                            ui.memory_mut(|m| m.toggle_popup(sid));
-                                        } else {
-                                            select_tool(tool, previous_tool, PaintTool::Select);
-                                        }
-                                    }
-                                    if sresp.secondary_clicked() {
-                                        ui.memory_mut(|m| m.toggle_popup(sid));
-                                    }
-                                    egui::popup::popup_below_widget(
-                                        ui,
-                                        sid,
-                                        &sresp,
-                                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                                        |ui| {
-                                            ui.set_min_width(175.0);
-                                            if ui
-                                                .selectable_label(
-                                                    *select_mode == SelectMode::Rectangular,
-                                                    "Rectangular selection",
-                                                )
-                                                .clicked()
-                                            {
-                                                *select_mode = SelectMode::Rectangular;
-                                                select_tool(tool, previous_tool, PaintTool::Select);
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                            if ui
-                                                .selectable_label(
-                                                    *select_mode == SelectMode::FreeForm,
-                                                    "Free-form lasso",
-                                                )
-                                                .clicked()
-                                            {
-                                                *select_mode = SelectMode::FreeForm;
-                                                select_tool(tool, previous_tool, PaintTool::Select);
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                            ui.separator();
-                                            if ui.button("Select all (Ctrl+A)").clicked() {
-                                                actions.select_all = true;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    has_selection,
-                                                    egui::Button::new("Invert colors"),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.invert_selection = true;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                            if ui
-                                                .add_enabled(
-                                                    has_selection,
-                                                    egui::Button::new("Delete (Del)"),
-                                                )
-                                                .clicked()
-                                            {
-                                                actions.delete_selection = true;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                            ui.separator();
-                                            ui.checkbox(
-                                                transparent_selection,
-                                                "Transparent selection",
-                                            );
-                                        },
-                                    );
-
-                                    ui.vertical(|ui| {
-                                        if studio_row_btn(
-                                            ui,
-                                            60.0,
-                                            "Crop",
-                                            false,
-                                            has_selection,
-                                            "Crop canvas to active selection",
-                                            draw_crop_glyph,
-                                        ) {
-                                            actions.crop_selection = true;
-                                        }
-                                        if studio_row_btn(
-                                            ui,
-                                            60.0,
-                                            "Resize",
-                                            false,
-                                            true,
-                                            "Resize & Skew canvas (Ctrl+W)",
-                                            draw_resize_glyph,
-                                        ) {
-                                            actions.open_resize_skew = true;
-                                        }
-                                        let rid = ui.make_persistent_id("studio_rotate_popup");
-                                        let (rrect, rresp) = ui.allocate_exact_size(
-                                            Vec2::new(60.0, 14.0),
-                                            Sense::click(),
-                                        );
-                                        paint_row_btn_visuals(
-                                            ui,
-                                            rrect,
-                                            &rresp,
-                                            "Rotate",
-                                            true,
-                                            true,
-                                            draw_rotate_glyph,
-                                        );
-                                        let rresp = rresp.on_hover_text("Rotate or flip canvas");
-                                        if rresp.clicked() {
-                                            ui.memory_mut(|m| m.toggle_popup(rid));
-                                        }
-                                        egui::popup::popup_below_widget(
-                                            ui,
-                                            rid,
-                                            &rresp,
-                                            egui::PopupCloseBehavior::CloseOnClickOutside,
-                                            |ui| {
-                                                ui.set_min_width(145.0);
-                                                if ui.button("Rotate right 90°").clicked() {
-                                                    actions.rotate_90_cw = true;
-                                                    ui.memory_mut(|m| m.close_popup());
-                                                }
-                                                if ui.button("Rotate left 90°").clicked() {
-                                                    actions.rotate_90_ccw = true;
-                                                    ui.memory_mut(|m| m.close_popup());
-                                                }
-                                                if ui.button("Rotate 180°").clicked() {
-                                                    actions.rotate_180 = true;
-                                                    ui.memory_mut(|m| m.close_popup());
-                                                }
-                                                ui.separator();
-                                                if ui.button("Flip vertical").clicked() {
-                                                    actions.flip_v = true;
-                                                    ui.memory_mut(|m| m.close_popup());
-                                                }
-                                                if ui.button("Flip horizontal").clicked() {
-                                                    actions.flip_h = true;
-                                                    ui.memory_mut(|m| m.close_popup());
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                            });
-
-                            ribbon_divider(ui);
-
-                            // --- 3. TOOLS (Compact 2x3 icon grid) ---
-                            ribbon_group(ui, "Tools", |ui| {
-                                ui.vertical(|ui| {
-                                    ui.add_space(1.0);
-                                    ui.horizontal(|ui| {
-                                        if studio_tool_cell(
-                                            ui,
-                                            *tool == PaintTool::Pencil,
-                                            "Pencil (Left: Ink 1, Right: Ink 2)",
-                                            draw_pencil_icon,
-                                        ) {
-                                            select_tool(tool, previous_tool, PaintTool::Pencil);
-                                        }
-                                        if studio_tool_cell(
-                                            ui,
-                                            *tool == PaintTool::FillBucket,
-                                            "Fill Bucket (Left: Ink 1, Right: Ink 2)",
-                                            draw_bucket_icon,
-                                        ) {
-                                            select_tool(tool, previous_tool, PaintTool::FillBucket);
-                                        }
-                                        if studio_tool_cell(
-                                            ui,
-                                            *tool == PaintTool::Text,
-                                            "Text (Click canvas to type with fonts)",
-                                            draw_text_icon,
-                                        ) {
-                                            select_tool(tool, previous_tool, PaintTool::Text);
-                                        }
-                                    });
-                                    ui.add_space(2.0);
-                                    ui.horizontal(|ui| {
-                                        if studio_tool_cell(
-                                            ui,
-                                            *tool == PaintTool::Eraser,
-                                            "Eraser (Left: erase, Right: Color Eraser)",
-                                            draw_eraser_icon,
-                                        ) {
-                                            select_tool(tool, previous_tool, PaintTool::Eraser);
-                                        }
-                                        if studio_tool_cell(
-                                            ui,
-                                            *tool == PaintTool::ColorPicker,
-                                            "Eyedropper (auto-returns to previous tool)",
-                                            draw_eyedropper_icon,
-                                        ) {
-                                            select_tool(tool, previous_tool, PaintTool::ColorPicker);
-                                        }
-                                        if studio_tool_cell(
-                                            ui,
-                                            *tool == PaintTool::Magnifier,
-                                            "Zoom (Left: zoom in, Right: zoom out)",
-                                            draw_magnifier_icon,
-                                        ) {
-                                            select_tool(tool, previous_tool, PaintTool::Magnifier);
-                                        }
-                                    });
-                                });
-                            });
-
-                            ribbon_divider(ui);
-
-                            // --- 4. BRUSHES (All 9 textured brushes) ---
-                            ribbon_group(ui, "Brushes", |ui| {
-                                let bid = ui.make_persistent_id("studio_brushes_popup");
-                                let bresp = studio_tall_btn(
-                                    ui,
-                                    44.0,
-                                    "Brush",
-                                    true,
-                                    *tool == PaintTool::Brush,
-                                    brush_kind.label(),
-                                    draw_brush_icon,
-                                );
-                                if bresp.clicked() {
-                                    select_tool(tool, previous_tool, PaintTool::Brush);
-                                    ui.memory_mut(|m| m.toggle_popup(bid));
+                match *tool {
+                    PaintTool::Shape => {
+                        ui.label(RichText::new("Shape:").small().color(STUDIO_MUTED));
+                        egui::ComboBox::from_id_salt("inkscape_top_shape_combo")
+                            .selected_text(shape.label())
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for sh in PaintShape::ALL {
+                                    ui.selectable_value(shape, sh, sh.label());
                                 }
-                                egui::popup::popup_below_widget(
-                                    ui,
-                                    bid,
-                                    &bresp,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(165.0);
-                                        for b in BrushKind::ALL {
-                                            if ui
-                                                .selectable_label(*brush_kind == b, b.label())
-                                                .clicked()
-                                            {
-                                                *brush_kind = b;
-                                                select_tool(tool, previous_tool, PaintTool::Brush);
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                        }
-                                    },
-                                );
                             });
-
-                            ribbon_divider(ui);
-
-                            // --- 5. SHAPES (All 23 shapes + Outline & Fill) ---
-                            ribbon_group(ui, "Shapes", |ui| {
-                                ui.horizontal(|ui| {
-                                    egui::Frame::new()
-                                        .fill(STUDIO_SURFACE)
-                                        .stroke(Stroke::new(1.0_f32, STUDIO_BORDER))
-                                        .corner_radius(3.0)
-                                        .inner_margin(egui::Margin::same(2))
-                                        .show(ui, |ui| {
-                                            egui::ScrollArea::vertical()
-                                                .id_salt("studio_shapes_gallery")
-                                                .max_height(38.0)
-                                                .max_width(150.0)
-                                                .show(ui, |ui| {
-                                                    ui.spacing_mut().item_spacing =
-                                                        Vec2::new(2.0, 2.0);
-                                                    for row in PaintShape::ALL.chunks(7) {
-                                                        ui.horizontal(|ui| {
-                                                            for &sh in row {
-                                                                let is_sel = *tool
-                                                                    == PaintTool::Shape
-                                                                    && *shape == sh;
-                                                                if studio_shape_cell(
-                                                                    ui, is_sel, sh,
-                                                                ) {
-                                                                    *shape = sh;
-                                                                    select_tool(
-                                                                        tool,
-                                                                        previous_tool,
-                                                                        PaintTool::Shape,
-                                                                    );
-                                                                }
-                                                            }
-                                                        });
-                                                    }
-                                                });
-                                        });
-
-                                    ui.vertical(|ui| {
-                                        ui.add_space(1.0);
-                                        ui.menu_button(
-                                            RichText::new("Outline").size(10.0).color(STUDIO_TEXT),
-                                            |ui| {
-                                                for st in ShapeStyle::ALL {
-                                                    if ui
-                                                        .selectable_label(
-                                                            *outline_style == st,
-                                                            st.label(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        *outline_style = st;
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                            },
-                                        );
-                                        ui.add_space(1.0);
-                                        ui.menu_button(
-                                            RichText::new("Fill").size(10.0).color(STUDIO_TEXT),
-                                            |ui| {
-                                                for st in ShapeStyle::ALL {
-                                                    if ui
-                                                        .selectable_label(
-                                                            *fill_style == st,
-                                                            st.label(),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        *fill_style = st;
-                                                        ui.close_menu();
-                                                    }
-                                                }
-                                            },
-                                        );
-                                    });
-                                });
-                            });
-
-                            ribbon_divider(ui);
-
-                            // --- 6. STROKE SIZE ---
-                            ribbon_group(ui, "Stroke", |ui| {
-                                let sz_id = ui.make_persistent_id("studio_size_popup");
-                                let sz_resp = studio_tall_btn(
-                                    ui,
-                                    38.0,
-                                    &format!("{}px", *stroke_size),
-                                    true,
-                                    false,
-                                    "Brush & shape stroke width",
-                                    draw_size_icon,
-                                );
-                                if sz_resp.clicked() {
-                                    ui.memory_mut(|m| m.toggle_popup(sz_id));
-                                }
-                                egui::popup::popup_below_widget(
-                                    ui,
-                                    sz_id,
-                                    &sz_resp,
-                                    egui::PopupCloseBehavior::CloseOnClickOutside,
-                                    |ui| {
-                                        ui.set_min_width(135.0);
-                                        for &px in &SIZE_PRESETS {
-                                            let (rect, resp) = ui.allocate_exact_size(
-                                                Vec2::new(125.0, 22.0),
-                                                Sense::click(),
-                                            );
-                                            if resp.hovered() || *stroke_size == px {
-                                                ui.painter().rect_filled(
-                                                    rect,
-                                                    3.0,
-                                                    STUDIO_SEL_FILL,
-                                                );
-                                            }
-                                            let y = rect.center().y;
-                                            ui.painter().line_segment(
-                                                [
-                                                    Pos2::new(rect.left() + 8.0, y),
-                                                    Pos2::new(rect.right() - 34.0, y),
-                                                ],
-                                                Stroke::new(px as f32, Color32::WHITE),
-                                            );
-                                            ui.painter().text(
-                                                Pos2::new(rect.right() - 6.0, y),
-                                                Align2::RIGHT_CENTER,
-                                                format!("{px}px"),
-                                                FontId::proportional(11.0),
-                                                STUDIO_TEXT,
-                                            );
-                                            if resp.clicked() {
-                                                *stroke_size = px;
-                                                ui.memory_mut(|m| m.close_popup());
-                                            }
-                                        }
-                                        ui.separator();
-                                        ui.horizontal(|ui| {
-                                            ui.label("Custom:");
-                                            ui.add(
-                                                egui::DragValue::new(stroke_size)
-                                                    .range(1..=64)
-                                                    .suffix(" px"),
-                                            );
-                                        });
-                                    },
-                                );
-                            });
-
-                            ribbon_divider(ui);
-
-                            // --- 7. INK & SHADES PALETTE ---
-                            ribbon_group(ui, "Ink & Shades", |ui| {
-                                ui.horizontal(|ui| {
-                                    draw_ink_slot(
-                                        ui,
-                                        "Ink 1",
-                                        *color1,
-                                        *active_slot == ActiveColorSlot::Color1,
-                                        "Primary Ink / Outline (Left-click)",
-                                        || *active_slot = ActiveColorSlot::Color1,
-                                    );
-                                    draw_ink_slot(
-                                        ui,
-                                        "Ink 2",
-                                        *color2,
-                                        *active_slot == ActiveColorSlot::Color2,
-                                        "Paper / Fill / Eraser (Right-click)",
-                                        || *active_slot = ActiveColorSlot::Color2,
-                                    );
-
-                                    ui.add_space(2.0);
-                                    ui.vertical(|ui| {
-                                        ui.spacing_mut().item_spacing = Vec2::new(1.5, 1.5);
-                                        ui.horizontal(|ui| {
-                                            for c in PAINT_PALETTE_SHADES_ROW3 {
-                                                draw_dark_swatch(
-                                                    ui,
-                                                    c,
-                                                    active_slot,
-                                                    color1,
-                                                    color2,
-                                                );
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            for c in PAINT_PALETTE_ROW1 {
-                                                draw_dark_swatch(
-                                                    ui,
-                                                    c,
-                                                    active_slot,
-                                                    color1,
-                                                    color2,
-                                                );
-                                            }
-                                        });
-                                        ui.horizontal(|ui| {
-                                            for c in PAINT_PALETTE_ROW2 {
-                                                draw_dark_swatch(
-                                                    ui,
-                                                    c,
-                                                    active_slot,
-                                                    color1,
-                                                    color2,
-                                                );
-                                            }
-                                        });
-                                    });
-
-                                    ui.add_space(2.0);
-                                    let ec_id = ui.make_persistent_id("studio_custom_color");
-                                    let ec_resp = studio_tall_btn(
-                                        ui,
-                                        34.0,
-                                        "Mix",
-                                        false,
-                                        false,
-                                        "Custom shade / color picker",
-                                        draw_color_wheel_icon,
-                                    );
-                                    if ec_resp.clicked() {
-                                        ui.memory_mut(|m| m.toggle_popup(ec_id));
-                                    }
-                                    egui::popup::popup_below_widget(
-                                        ui,
-                                        ec_id,
-                                        &ec_resp,
-                                        egui::PopupCloseBehavior::CloseOnClickOutside,
-                                        |ui| {
-                                            let target = match *active_slot {
-                                                ActiveColorSlot::Color1 => color1,
-                                                ActiveColorSlot::Color2 => color2,
-                                            };
-                                            ui.label(RichText::new("Custom Ink / Shade").strong());
-                                            ui.color_edit_button_srgba(target);
-                                        },
-                                    );
-                                });
-                            });
-                        });
+                        ui.separator();
+                        ui.label(RichText::new("Border:").small().color(STUDIO_MUTED));
+                        ui.add(egui::Slider::new(stroke_size, 1..=12).suffix(" passes"))
+                            .on_hover_text("Number of concentric vector outline passes for thicker shape borders");
+                        ui.separator();
+                        let mut filled = *fill_style != ShapeStyle::None;
+                        if ui.checkbox(&mut filled, "Hatch Fill").changed() {
+                            *fill_style = if filled {
+                                ShapeStyle::Solid
+                            } else {
+                                ShapeStyle::None
+                            };
+                        }
                     }
-                    PaintRibbonTab::View => {
-                        ui.horizontal(|ui| {
-                            ribbon_group(ui, "Zoom", |ui| {
-                                ui.horizontal(|ui| {
-                                    if ui.button("Zoom In").clicked() {
-                                        actions.zoom_in = true;
-                                    }
-                                    if ui.button("Zoom Out").clicked() {
-                                        actions.zoom_out = true;
-                                    }
-                                    if ui.button("100%").clicked() {
-                                        actions.zoom_100 = true;
-                                    }
-                                    if ui.button("Fit Sheet").clicked() {
-                                        actions.fit_canvas = true;
+                    PaintTool::Text => {
+                        ui.label(
+                            RichText::new("Text Tool: Click anywhere on the canvas to add a vector text block (use Cursor to move/edit anytime)")
+                                .small()
+                                .color(Color32::from_rgb(130, 195, 250)),
+                        );
+                    }
+                    PaintTool::Pencil | PaintTool::Brush | PaintTool::Eraser => {
+                        ui.label(RichText::new("Stroke Size:").small().color(STUDIO_MUTED));
+                        ui.add(egui::Slider::new(stroke_size, 1..=32).suffix(" px"));
+                        if *tool == PaintTool::Brush {
+                            ui.separator();
+                            egui::ComboBox::from_id_salt("inkscape_brush_combo")
+                                .selected_text(brush_kind.label())
+                                .width(120.0)
+                                .show_ui(ui, |ui| {
+                                    for b in BrushKind::ALL {
+                                        ui.selectable_value(brush_kind, b, b.label());
                                     }
                                 });
-                            });
-                            ribbon_divider(ui);
-                            ribbon_group(ui, "Overlays", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(show_rulers, "Rulers");
-                                    ui.checkbox(show_gridlines, "Gridlines");
-                                    ui.checkbox(show_status_bar, "Status Bar");
-                                });
-                            });
-                            ribbon_divider(ui);
-                            ribbon_group(ui, "Live Preview", |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.checkbox(show_plotter_preview, "Show Preview");
-                                    ui.checkbox(preview_expanded, "50/50 Split");
-                                });
-                            });
-                        });
+                        }
+                    }
+                    _ => {
+                        if ui.small_button("Rotate 90°").clicked() {
+                            actions.rotate_90_cw = true;
+                        }
+                        if ui.small_button("Flip H").clicked() {
+                            actions.flip_h = true;
+                        }
+                        if ui.small_button("Flip V").clicked() {
+                            actions.flip_v = true;
+                        }
+                        if ui.small_button("Resize Canvas").clicked() {
+                            actions.open_resize_skew = true;
+                        }
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(show_status_bar, "Status");
+                    ui.checkbox(show_gridlines, "Grid");
+                    ui.checkbox(show_rulers, "Rulers");
+                    ui.separator();
+                    if ui.small_button("Fit").on_hover_text("Fit canvas to window").clicked() {
+                        actions.fit_canvas = true;
+                    }
+                    if ui.small_button("100%").clicked() {
+                        actions.zoom_100 = true;
                     }
                 });
+            });
         });
 
     // Contextual Text Bar (only visible when placing text)
@@ -872,6 +358,242 @@ pub fn draw_paint_ribbon(
     }
 
     actions
+}
+
+/// Inkscape-style sleek vertical left toolbox rail for the Studio canvas.
+pub fn draw_inkscape_toolbox(
+    ui: &mut Ui,
+    tool: &mut PaintTool,
+    previous_tool: &mut PaintTool,
+    shape: &mut PaintShape,
+) {
+    let pick = |cur: &mut PaintTool, prev: &mut PaintTool, next: PaintTool| {
+        if *cur != PaintTool::ColorPicker && next == PaintTool::ColorPicker {
+            *prev = *cur;
+        }
+        *cur = next;
+    };
+
+    egui::Frame::new()
+        .fill(Color32::from_rgb(20, 25, 32))
+        .stroke(Stroke::new(1.0_f32, STUDIO_BORDER))
+        .inner_margin(egui::Margin::symmetric(4, 6))
+        .show(ui, |ui| {
+            ui.set_width(32.0);
+            ui.vertical_centered(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(0.0, 5.0);
+
+                // 1. CURSOR / SELECT (Top of Inkscape rail!)
+                if inkscape_tool_btn(
+                    ui,
+                    *tool == PaintTool::Select,
+                    "Cursor / Select (S) â€” click any shape, text, or image to select & move",
+                    draw_cursor_icon,
+                ) {
+                    pick(tool, previous_tool, PaintTool::Select);
+                }
+
+                ui.separator();
+
+                // 2. PRIMARY VECTOR SHAPES (Inkscape style: Rect, Circle, Star, Line + More Shapes popup)
+                if inkscape_shape_btn(
+                    ui,
+                    *tool == PaintTool::Shape && *shape == PaintShape::Rectangle,
+                    PaintShape::Rectangle,
+                    "Rectangle (R)",
+                ) {
+                    *shape = PaintShape::Rectangle;
+                    pick(tool, previous_tool, PaintTool::Shape);
+                }
+                if inkscape_shape_btn(
+                    ui,
+                    *tool == PaintTool::Shape && *shape == PaintShape::Oval,
+                    PaintShape::Oval,
+                    "Circle / Ellipse (E)",
+                ) {
+                    *shape = PaintShape::Oval;
+                    pick(tool, previous_tool, PaintTool::Shape);
+                }
+                if inkscape_shape_btn(
+                    ui,
+                    *tool == PaintTool::Shape && *shape == PaintShape::FivePointStar,
+                    PaintShape::FivePointStar,
+                    "Star / Polygon",
+                ) {
+                    *shape = PaintShape::FivePointStar;
+                    pick(tool, previous_tool, PaintTool::Shape);
+                }
+                if inkscape_shape_btn(
+                    ui,
+                    *tool == PaintTool::Shape && *shape == PaintShape::Line,
+                    PaintShape::Line,
+                    "Line (L)",
+                ) {
+                    *shape = PaintShape::Line;
+                    pick(tool, previous_tool, PaintTool::Shape);
+                }
+
+                // More Shapes popup button (all 23 shapes in a clean floating grid)
+                let more_id = ui.make_persistent_id("inkscape_more_shapes_popup");
+                let more_active = *tool == PaintTool::Shape
+                    && !matches!(
+                        *shape,
+                        PaintShape::Rectangle
+                            | PaintShape::Oval
+                            | PaintShape::FivePointStar
+                            | PaintShape::Line
+                    );
+                let (mrect, mresp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+                if ui.is_rect_visible(mrect) {
+                    let (bg, border) = if more_active {
+                        (STUDIO_SEL_FILL, Stroke::new(1.3_f32, STUDIO_SEL_BORDER))
+                    } else if mresp.hovered() {
+                        (STUDIO_HOVER_FILL, Stroke::new(1.0_f32, STUDIO_HOVER_BORDER))
+                    } else {
+                        (Color32::from_rgb(28, 35, 44), Stroke::new(1.0_f32, STUDIO_BORDER))
+                    };
+                    ui.painter().rect(mrect, 4.0, bg, border, StrokeKind::Middle);
+                    ui.painter().text(
+                        mrect.center(),
+                        Align2::CENTER_CENTER,
+                        "+",
+                        FontId::proportional(15.0),
+                        Color32::WHITE,
+                    );
+                }
+                let mresp = mresp.on_hover_text("More Shapes (Triangle, Hexagon, Arrows, Heart, Curve...)");
+                if mresp.clicked() {
+                    ui.memory_mut(|m| m.toggle_popup(more_id));
+                }
+                egui::popup::popup_below_widget(
+                    ui,
+                    more_id,
+                    &mresp,
+                    egui::PopupCloseBehavior::CloseOnClickOutside,
+                    |ui| {
+                        ui.label(RichText::new("All Vector Shapes").small().strong());
+                        ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                        for row in PaintShape::ALL.chunks(6) {
+                            ui.horizontal(|ui| {
+                                for &sh in row {
+                                    let is_sel = *tool == PaintTool::Shape && *shape == sh;
+                                    if studio_shape_cell(ui, is_sel, sh) {
+                                        *shape = sh;
+                                        pick(tool, previous_tool, PaintTool::Shape);
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+
+                ui.separator();
+
+                // 3. TEXT, PENCIL, BRUSH, ERASER, ZOOM
+                if inkscape_tool_btn(
+                    ui,
+                    *tool == PaintTool::Text,
+                    "Text Tool (T) â€” click canvas to write in smooth 1-line or outline fonts",
+                    draw_text_icon,
+                ) {
+                    pick(tool, previous_tool, PaintTool::Text);
+                }
+                if inkscape_tool_btn(
+                    ui,
+                    *tool == PaintTool::Pencil,
+                    "Freehand Pencil (P)",
+                    draw_pencil_icon,
+                ) {
+                    pick(tool, previous_tool, PaintTool::Pencil);
+                }
+                if inkscape_tool_btn(
+                    ui,
+                    *tool == PaintTool::Brush,
+                    "Brush",
+                    draw_brush_icon,
+                ) {
+                    pick(tool, previous_tool, PaintTool::Brush);
+                }
+                if inkscape_tool_btn(
+                    ui,
+                    *tool == PaintTool::Eraser,
+                    "Eraser",
+                    draw_eraser_icon,
+                ) {
+                    pick(tool, previous_tool, PaintTool::Eraser);
+                }
+                if inkscape_tool_btn(
+                    ui,
+                    *tool == PaintTool::Magnifier,
+                    "Zoom (Left: In, Right: Out)",
+                    draw_magnifier_icon,
+                ) {
+                    pick(tool, previous_tool, PaintTool::Magnifier);
+                }
+            });
+        });
+}
+
+fn inkscape_tool_btn(
+    ui: &mut Ui,
+    active: bool,
+    tip: &str,
+    draw_fn: fn(&egui::Painter, Rect),
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (bg, border) = if active {
+            (STUDIO_SEL_FILL, Stroke::new(1.4_f32, STUDIO_SEL_BORDER))
+        } else if resp.hovered() {
+            (STUDIO_HOVER_FILL, Stroke::new(1.0_f32, STUDIO_HOVER_BORDER))
+        } else {
+            (Color32::from_rgb(28, 35, 44), Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 68)))
+        };
+        ui.painter().rect(rect, 4.0, bg, border, StrokeKind::Middle);
+        draw_fn(ui.painter(), rect.shrink(4.0));
+    }
+    resp.on_hover_text(tip).clicked()
+}
+
+fn inkscape_shape_btn(
+    ui: &mut Ui,
+    active: bool,
+    shape: PaintShape,
+    tip: &str,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (bg, border) = if active {
+            (STUDIO_SEL_FILL, Stroke::new(1.4_f32, STUDIO_SEL_BORDER))
+        } else if resp.hovered() {
+            (STUDIO_HOVER_FILL, Stroke::new(1.0_f32, STUDIO_HOVER_BORDER))
+        } else {
+            (Color32::from_rgb(28, 35, 44), Stroke::new(1.0_f32, Color32::from_rgb(44, 54, 68)))
+        };
+        ui.painter().rect(rect, 4.0, bg, border, StrokeKind::Middle);
+        let p = ui.painter();
+        let c = rect.center();
+        let s = Stroke::new(1.4_f32, Color32::from_rgb(225, 236, 248));
+        match shape {
+            PaintShape::Rectangle => {
+                p.rect_stroke(Rect::from_center_size(c, Vec2::new(15.0, 11.0)), 0.0, s, StrokeKind::Middle);
+            }
+            PaintShape::Oval => {
+                p.circle_stroke(c, 7.0, s);
+            }
+            PaintShape::FivePointStar => {
+                draw_star(p, c, 7.5, 5, s);
+            }
+            PaintShape::Line => {
+                p.line_segment([Pos2::new(c.x - 7.0, c.y + 6.0), Pos2::new(c.x + 7.0, c.y - 6.0)], s);
+            }
+            _ => {
+                p.rect_stroke(Rect::from_center_size(c, Vec2::new(13.0, 13.0)), 2.0, s, StrokeKind::Middle);
+            }
+        }
+    }
+    resp.on_hover_text(tip).clicked()
 }
 
 /// Ultra-compact auto-width ribbon group (never expands greedily; gives inner scroll areas full space).
@@ -1173,6 +895,19 @@ fn draw_copy_glyph(p: &egui::Painter, r: Rect, col: Color32) {
         s,
         StrokeKind::Middle,
     );
+}
+
+fn draw_cursor_icon(p: &egui::Painter, r: Rect) {
+    let tip = Pos2::new(r.left() + 2.5, r.top() + 1.5);
+    let bl = Pos2::new(r.left() + 2.5, r.bottom() - 2.0);
+    let mid = Pos2::new(r.center().x, r.bottom() - 5.0);
+    let br = Pos2::new(r.right() - 1.5, r.center().y + 1.5);
+    let pts = vec![tip, bl, mid, br];
+    p.add(egui::Shape::convex_polygon(
+        pts,
+        Color32::from_rgb(230, 238, 248),
+        Stroke::new(1.1_f32, STUDIO_ACCENT),
+    ));
 }
 
 fn draw_select_icon(p: &egui::Painter, r: Rect) {

@@ -5,6 +5,8 @@ use egui::Color32;
 use crate::studio::artboard::StudioArtboard;
 use crate::studio::brushes::{fill_polygons_styled, paint_styled_polyline};
 use crate::studio::types::{PaintShape, ShapeStyle};
+use crate::types::{Point2, Polyline, VectorDocument};
+use crate::vectorizer::generate_polygon_hatch;
 
 #[derive(Debug, Clone)]
 pub struct ActiveShapeSession {
@@ -63,6 +65,55 @@ impl ActiveShapeSession {
         }
     }
 
+    /// Convert this shape session into a pure, clean, single-stroke vector document
+    /// (with optional multi-pass concentric `border_thickness` and vector hatch fill).
+    pub fn to_vector_doc(
+        &self,
+        fill_style: ShapeStyle,
+        border_thickness: u32,
+        hatch_spacing_px: f64,
+    ) -> Option<(VectorDocument, f32, f32, f32, f32)> {
+        let (pts, fillable) = self.build_geometry();
+        if pts.len() < 2 {
+            return None;
+        }
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+        for &(x, y) in &pts {
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x);
+            max_y = max_y.max(y);
+        }
+        let w = (max_x - min_x).max(2.0);
+        let h = (max_y - min_y).max(2.0);
+
+        let poly: Polyline = pts
+            .iter()
+            .map(|&(x, y)| Point2::new((x - min_x) as f64, (y - min_y) as f64))
+            .collect();
+        let base = vec![poly];
+        let polylines = build_thick_shape_polylines(
+            &base,
+            w as f64,
+            h as f64,
+            border_thickness,
+            fillable && fill_style != ShapeStyle::None,
+            hatch_spacing_px,
+        );
+
+        let doc = VectorDocument {
+            polylines,
+            source_width: w as f64,
+            source_height: h as f64,
+            source_name: self.kind.label().to_string(),
+            y_down: true,
+        };
+        Some((doc, min_x, min_y, w, h))
+    }
+
     pub fn translate(&mut self, dx: f32, dy: f32) {
         self.x0 += dx;
         self.y0 += dy;
@@ -119,13 +170,16 @@ impl ActiveShapeSession {
                 (pts, self.poly_closed && self.poly_pts.len() >= 3)
             }
             PaintShape::Oval => {
-                let segs = 64;
-                let pts = (0..=segs)
+                let segs = 96;
+                let mut pts: Vec<(f32, f32)> = (0..segs)
                     .map(|i| {
                         let a = (i as f32 / segs as f32) * TAU;
                         (cx + a.cos() * rx, cy + a.sin() * ry)
                     })
                     .collect();
+                if let Some(&first) = pts.first() {
+                    pts.push(first);
+                }
                 (pts, true)
             }
             PaintShape::Rectangle => (
@@ -148,8 +202,8 @@ impl ActiveShapeSession {
                 ];
                 let mut pts = Vec::new();
                 for (ccx, ccy, a0, a1) in corners {
-                    for i in 0..=8 {
-                        let a = a0 + (a1 - a0) * (i as f32 / 8.0);
+                    for i in 0..=14 {
+                        let a = a0 + (a1 - a0) * (i as f32 / 14.0);
                         pts.push((ccx + a.cos() * r, ccy + a.sin() * r));
                     }
                 }
@@ -372,6 +426,72 @@ impl ActiveShapeSession {
             paint_styled_polyline(ab, &pts, outline_style, stroke_size, outline_color);
         }
     }
+}
+
+/// Generate concentric inset vector outlines for thicker pen-plotter borders (`1..=12` passes)
+/// plus optional vector hatch fill.
+pub fn build_thick_shape_polylines(
+    base_outline: &[Polyline],
+    w: f64,
+    h: f64,
+    border_thickness: u32,
+    fill_shapes: bool,
+    hatch_spacing_px: f64,
+) -> Vec<Polyline> {
+    let mut polylines: Vec<Polyline> = base_outline.to_vec();
+    let passes = border_thickness.clamp(1, 12);
+    let step_px = 1.4_f64;
+
+    if passes > 1 {
+        let cx = w * 0.5;
+        let cy = h * 0.5;
+        let rx = (w * 0.5).max(1.0);
+        let ry = (h * 0.5).max(1.0);
+        for poly in base_outline {
+            if poly.len() < 2 {
+                continue;
+            }
+            let closed = poly.len() >= 3 && poly[0].dist(*poly.last().unwrap()) < 1.0;
+            for k in 1..passes {
+                let inset = (k as f64) * step_px;
+                if closed {
+                    let sx = ((rx - inset) / rx).max(0.0);
+                    let sy = ((ry - inset) / ry).max(0.0);
+                    if sx <= 0.04 || sy <= 0.04 {
+                        break;
+                    }
+                    let ring: Polyline = poly
+                        .iter()
+                        .map(|pt| Point2::new(cx + (pt.x - cx) * sx, cy + (pt.y - cy) * sy))
+                        .collect();
+                    polylines.push(ring);
+                } else {
+                    // Open stroke (Line / Curve): parallel offset strokes
+                    let p0 = poly[0];
+                    let p1 = *poly.last().unwrap();
+                    let dx = p1.x - p0.x;
+                    let dy = p1.y - p0.y;
+                    let len = dx.hypot(dy).max(1e-6);
+                    let nx = -dy / len;
+                    let ny = dx / len;
+                    let sign = if k % 2 == 1 { 1.0 } else { -1.0 };
+                    let mag = ((k + 1) / 2) as f64 * step_px * sign;
+                    let shifted: Polyline = poly
+                        .iter()
+                        .map(|pt| Point2::new(pt.x + nx * mag, pt.y + ny * mag))
+                        .collect();
+                    polylines.push(shifted);
+                }
+            }
+        }
+    }
+
+    if fill_shapes && !base_outline.is_empty() {
+        let mut hatches = generate_polygon_hatch(base_outline, hatch_spacing_px.max(2.0));
+        polylines.append(&mut hatches);
+    }
+
+    polylines
 }
 
 fn regular_polygon(cx: f32, cy: f32, rx: f32, ry: f32, sides: usize, start_a: f32) -> Vec<(f32, f32)> {

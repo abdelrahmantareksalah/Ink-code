@@ -2,7 +2,7 @@ use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
 };
 
-use crate::sketch::SketchShape;
+use crate::sketch::{shape_to_vector_doc, SketchShape};
 use crate::types::{
     BedSettings, PlotStats, Point2, ToolpathSegment, TransformSettings,
 };
@@ -232,29 +232,30 @@ impl BedCanvasState {
         }
 
         let hit_test_layer = |pt_mm: Point2| -> Option<usize> {
-            // Prefer already-selected layer if overlapping, otherwise topmost visible layer
-            if let Some((idx, _)) = layers.iter().enumerate().find(|(_, l)| {
-                l.visible
-                    && l.selected
-                    && pt_mm.x >= l.bounds_min.x - 2.0
+            // Pick the smallest (innermost) visible layer containing `pt_mm` so nested shapes
+            // (e.g. a smaller circle inside a bigger circle) are always independently selectable!
+            let mut best: Option<(usize, f64)> = None;
+            for (idx, l) in layers.iter().enumerate() {
+                if !l.visible {
+                    continue;
+                }
+                if pt_mm.x >= l.bounds_min.x - 2.0
                     && pt_mm.x <= l.bounds_max.x + 2.0
                     && pt_mm.y >= l.bounds_min.y - 2.0
                     && pt_mm.y <= l.bounds_max.y + 2.0
-            }) {
-                return Some(idx);
+                {
+                    let area = ((l.bounds_max.x - l.bounds_min.x).max(0.1))
+                        * ((l.bounds_max.y - l.bounds_min.y).max(0.1));
+                    let better = match best {
+                        None => true,
+                        Some((_, best_area)) => area < best_area,
+                    };
+                    if better {
+                        best = Some((idx, area));
+                    }
+                }
             }
-            layers
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, l)| {
-                    l.visible
-                        && pt_mm.x >= l.bounds_min.x - 2.0
-                        && pt_mm.x <= l.bounds_max.x + 2.0
-                        && pt_mm.y >= l.bounds_min.y - 2.0
-                        && pt_mm.y <= l.bounds_max.y + 2.0
-                })
-                .map(|(idx, _)| idx)
+            best.map(|(idx, _)| idx)
         };
 
         // Press-down immediately selects a photo (or places text / erases in Sketch mode)
@@ -442,14 +443,21 @@ impl BedCanvasState {
                     }
                 }
                 DragMode::DrawShape(shape) => {
-                    let w = (self.shape_drag_end_mm.x - self.drag_start_mm.x).abs();
-                    let h = (self.shape_drag_end_mm.y - self.drag_start_mm.y).abs();
+                    let mut w = (self.shape_drag_end_mm.x - self.drag_start_mm.x).abs();
+                    let mut h = (self.shape_drag_end_mm.y - self.drag_start_mm.y).abs();
+                    if ui.input(|i| i.modifiers.shift) {
+                        let m = w.max(h);
+                        w = m;
+                        h = m;
+                    }
                     if w >= 2.0 || h >= 2.0 {
+                        let sx = if self.shape_drag_end_mm.x >= self.drag_start_mm.x { 1.0 } else { -1.0 };
+                        let sy = if self.shape_drag_end_mm.y >= self.drag_start_mm.y { 1.0 } else { -1.0 };
                         let center = Point2::new(
-                            (self.drag_start_mm.x + self.shape_drag_end_mm.x) * 0.5,
-                            (self.drag_start_mm.y + self.shape_drag_end_mm.y) * 0.5,
+                            self.drag_start_mm.x + sx * w * 0.5,
+                            self.drag_start_mm.y + sy * h * 0.5,
                         );
-                        result.finished_shape = Some((shape, center, w.max(5.0), h.max(5.0)));
+                        result.finished_shape = Some((shape, center, w.max(4.0), h.max(4.0)));
                     }
                 }
                 DragMode::None | DragMode::Pan => {}
@@ -616,17 +624,30 @@ impl BedCanvasState {
             }
         }
 
-        // Live shape drag preview
-        if matches!(self.drag_mode, DragMode::DrawShape(_)) {
-            let p0 = mm_to_screen(self.drag_start_mm);
-            let p1 = mm_to_screen(self.shape_drag_end_mm);
-            let preview_rect = Rect::from_two_pos(p0, p1);
-            painter.rect_stroke(
-                preview_rect,
-                0.0,
-                Stroke::new(1.8_f32, Color32::from_rgb(80, 220, 255)),
-                egui::StrokeKind::Outside,
-            );
+        // Live exact vector shape drag preview
+        if let DragMode::DrawShape(shape) = self.drag_mode {
+            let mut w = (self.shape_drag_end_mm.x - self.drag_start_mm.x).abs();
+            let mut h = (self.shape_drag_end_mm.y - self.drag_start_mm.y).abs();
+            if ui.input(|i| i.modifiers.shift) {
+                let m = w.max(h);
+                w = m;
+                h = m;
+            }
+            if w >= 1.0 || h >= 1.0 {
+                let sx = if self.shape_drag_end_mm.x >= self.drag_start_mm.x { 1.0 } else { -1.0 };
+                let sy = if self.shape_drag_end_mm.y >= self.drag_start_mm.y { 1.0 } else { -1.0 };
+                let min_x = self.drag_start_mm.x.min(self.drag_start_mm.x + sx * w);
+                let max_y = self.drag_start_mm.y.max(self.drag_start_mm.y + sy * h);
+                let doc = shape_to_vector_doc(shape, w.max(2.0), h.max(2.0));
+                let stroke = Stroke::new(1.8_f32, Color32::from_rgb(80, 220, 255));
+                for poly in &doc.polylines {
+                    for pair in poly.windows(2) {
+                        let p0 = mm_to_screen(Point2::new(min_x + pair[0].x, max_y - pair[0].y));
+                        let p1 = mm_to_screen(Point2::new(min_x + pair[1].x, max_y - pair[1].y));
+                        painter.line_segment([p0, p1], stroke);
+                    }
+                }
+            }
         }
 
         // Simulated pen head cursor when scrubbing

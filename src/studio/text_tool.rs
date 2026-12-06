@@ -6,7 +6,8 @@ use crate::sketch::{text_to_vector_doc, SketchFont};
 use crate::studio::artboard::StudioArtboard;
 use crate::studio::brushes::fill_polygons_styled;
 use crate::studio::types::ShapeStyle;
-use crate::types::{Point2, Polyline};
+use crate::types::{Point2, Polyline, VectorDocument};
+use crate::vectorizer::generate_polygon_hatch;
 
 static SYSTEM_FONTS: OnceLock<usvg::fontdb::Database> = OnceLock::new();
 
@@ -27,6 +28,7 @@ pub struct TextBoxSession {
     pub text: String,
     pub font: SketchFont,
     pub font_size_px: f32,
+    pub letter_spacing: f32,
     pub bold: bool,
     pub italic: bool,
     pub underline: bool,
@@ -42,14 +44,34 @@ impl TextBoxSession {
             width: 260.0,
             height: 90.0,
             text: String::new(),
-            font: SketchFont::Arial,
+            font: SketchFont::SingleStrokeSans,
             font_size_px: 36.0,
+            letter_spacing: 1.0,
             bold: false,
             italic: false,
             underline: false,
             strikethrough: false,
             opaque_bg: false,
         }
+    }
+
+    /// Build a pure-vector `VectorDocument` for this text block (1-line smooth strokes or clean outlines).
+    pub fn to_vector_doc(&self, fill_outline: bool) -> Option<(VectorDocument, f32, f32, f32, f32)> {
+        build_vector_text_doc(
+            &self.text,
+            self.font,
+            self.font_size_px,
+            self.letter_spacing,
+            self.italic,
+            self.underline,
+            self.strikethrough,
+            fill_outline,
+        )
+        .map(|doc| {
+            let w = (doc.source_width as f32).max(12.0);
+            let h = (doc.source_height as f32).max(12.0);
+            (doc, self.x, self.y, w, h)
+        })
     }
 
     /// Rasterize the active MS Paint text box onto the unified artboard.
@@ -78,9 +100,14 @@ impl TextBoxSession {
         }
 
         // 2. Single-stroke plotter stick font
-        if self.font == SketchFont::SingleStroke {
-            if let Ok(doc) = text_to_vector_doc(&self.text, SketchFont::SingleStroke, self.font_size_px as f64, 0.4) {
-                let scale = (self.font_size_px / 16.0).max(0.5);
+        if self.font.is_single_stroke() {
+            if let Ok(doc) = text_to_vector_doc(
+                &self.text,
+                self.font,
+                self.font_size_px as f64,
+                self.letter_spacing as f64,
+                0.4,
+            ) {
                 let stroke_sz = if self.bold {
                     (self.font_size_px * 0.11).round().max(2.0) as u32
                 } else {
@@ -88,12 +115,10 @@ impl TextBoxSession {
                 };
                 for poly in &doc.polylines {
                     for w in poly.windows(2) {
-                        let skew0 = if self.italic { -w[0].y as f32 * 0.22 } else { 0.0 };
-                        let skew1 = if self.italic { -w[1].y as f32 * 0.22 } else { 0.0 };
-                        let x0 = self.x + 6.0 + w[0].x as f32 * scale + skew0;
-                        let y0 = self.y + 8.0 + w[0].y as f32 * scale;
-                        let x1 = self.x + 6.0 + w[1].x as f32 * scale + skew1;
-                        let y1 = self.y + 8.0 + w[1].y as f32 * scale;
+                        let x0 = self.x + 6.0 + w[0].x as f32;
+                        let y0 = self.y + 8.0 + w[0].y as f32;
+                        let x1 = self.x + 6.0 + w[1].x as f32;
+                        let y1 = self.y + 8.0 + w[1].y as f32;
                         ab.paint_stroke(x0, y0, x1, y1, stroke_sz, fg_color, false);
                     }
                 }
@@ -146,15 +171,20 @@ impl TextBoxSession {
 
         if !rendered_any {
             // Graceful fallback to single-stroke vector font
-            if let Ok(doc) = text_to_vector_doc(&self.text, SketchFont::SingleStroke, self.font_size_px as f64, 0.4) {
-                let scale = (self.font_size_px / 16.0).max(0.5);
+            if let Ok(doc) = text_to_vector_doc(
+                &self.text,
+                SketchFont::SingleStrokeSans,
+                self.font_size_px as f64,
+                self.letter_spacing as f64,
+                0.4,
+            ) {
                 for poly in &doc.polylines {
                     for w in poly.windows(2) {
                         ab.paint_stroke(
-                            self.x + 6.0 + w[0].x as f32 * scale,
-                            self.y + 8.0 + w[0].y as f32 * scale,
-                            self.x + 6.0 + w[1].x as f32 * scale,
-                            self.y + 8.0 + w[1].y as f32 * scale,
+                            self.x + 6.0 + w[0].x as f32,
+                            self.y + 8.0 + w[0].y as f32,
+                            self.x + 6.0 + w[1].x as f32,
+                            self.y + 8.0 + w[1].y as f32,
                             2,
                             fg_color,
                             false,
@@ -188,6 +218,58 @@ impl TextBoxSession {
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_vector_text_doc(
+    text: &str,
+    font: SketchFont,
+    font_size_px: f32,
+    letter_spacing: f32,
+    italic: bool,
+    underline: bool,
+    strikethrough: bool,
+    fill_outline: bool,
+) -> Option<VectorDocument> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    let effective_font = if italic && font == SketchFont::SingleStrokeSans {
+        SketchFont::SingleStrokeItalic
+    } else {
+        font
+    };
+    let mut doc = text_to_vector_doc(
+        text,
+        effective_font,
+        font_size_px.max(6.0) as f64,
+        letter_spacing.clamp(0.4, 2.5) as f64,
+        0.4,
+    )
+    .ok()?;
+
+    if fill_outline && !effective_font.is_single_stroke() && !doc.polylines.is_empty() {
+        let mut hatches = generate_polygon_hatch(&doc.polylines, (font_size_px as f64 * 0.08).max(1.5));
+        doc.polylines.append(&mut hatches);
+    }
+
+    if underline || strikethrough {
+        let w = doc.source_width.max(8.0);
+        let h = doc.source_height.max(8.0);
+        if underline {
+            let uy = h + (font_size_px as f64 * 0.12).max(2.0);
+            doc.polylines
+                .push(vec![Point2::new(0.0, uy), Point2::new(w, uy)]);
+            doc.source_height = uy;
+        }
+        if strikethrough {
+            let sy = h * 0.52;
+            doc.polylines
+                .push(vec![Point2::new(0.0, sy), Point2::new(w, sy)]);
+        }
+    }
+
+    Some(doc)
 }
 
 fn collect_filled_glyph_polygons(

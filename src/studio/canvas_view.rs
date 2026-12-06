@@ -15,6 +15,51 @@ use crate::vectorizer::{
     PlotColorMode, RenderQuality, ShadeStyle, VectorizeMode, VectorizeSettings,
 };
 
+fn hit_test_innermost_object(objects: &[StudioObject], px: f32, py: f32) -> Option<usize> {
+    let mut best: Option<(usize, f32)> = None;
+    for (i, obj) in objects.iter().enumerate() {
+        if obj.contains_artboard_pt(px, py) {
+            let area = (obj.width.max(1.0)) * (obj.height.max(1.0));
+            if best.is_none_or(|(_, ba)| area < ba) {
+                best = Some((i, area));
+            }
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+fn push_shape_as_vector_object(
+    objects: &mut Vec<StudioObject>,
+    selected_object: &mut Option<usize>,
+    session: &ActiveShapeSession,
+    fill_style: ShapeStyle,
+    border_thickness: u32,
+) -> bool {
+    let next_id = objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    if let Some(obj) = StudioObject::from_shape_session(next_id, session, fill_style, border_thickness) {
+        objects.push(obj);
+        *selected_object = Some(objects.len() - 1);
+        true
+    } else {
+        false
+    }
+}
+
+fn push_text_as_vector_object(
+    objects: &mut Vec<StudioObject>,
+    selected_object: &mut Option<usize>,
+    session: &TextBoxSession,
+) -> bool {
+    let next_id = objects.iter().map(|o| o.id).max().unwrap_or(0) + 1;
+    if let Some(obj) = StudioObject::from_text_session(next_id, session) {
+        objects.push(obj);
+        *selected_object = Some(objects.len() - 1);
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResizeHandle {
     Right,
@@ -104,7 +149,7 @@ impl StudioViewport {
         ctx: &Context,
         ui: &mut Ui,
         artboard: &mut StudioArtboard,
-        objects: &mut [StudioObject],
+        objects: &mut Vec<StudioObject>,
         selected_object: &mut Option<usize>,
         tool: PaintTool,
         select_mode: SelectMode,
@@ -241,31 +286,19 @@ impl StudioViewport {
                         );
                         if !sr.expand(14.0).contains(pos) {
                             if let Some(s) = active_shape.take() {
-                                s.commit_to_artboard(
-                                    artboard,
-                                    outline_style,
-                                    fill_style,
-                                    stroke_size,
-                                    *color1,
-                                    *color2,
-                                );
-                                events.artboard_changed = true;
+                                if push_shape_as_vector_object(objects, selected_object, &s, fill_style, stroke_size) {
+                                    events.object_changed = true;
+                                }
                             }
                         }
                     }
                 }
 
-                // Right-click OR Select-tool click on any imported Image/SVG object selects it to edit its options!
+                // Right-click OR Select-tool click picks the innermost (smallest-area) object so nested circles work!
                 if !is_right && tool == PaintTool::Select {
-                    let hit = (0..objects.len())
-                        .rev()
-                        .find(|&i| objects[i].contains_artboard_pt(px, py));
-                    *selected_object = hit;
+                    *selected_object = hit_test_innermost_object(objects, px, py);
                 } else if is_right {
-                    if let Some(hit) = (0..objects.len())
-                        .rev()
-                        .find(|&i| objects[i].contains_artboard_pt(px, py))
-                    {
+                    if let Some(hit) = hit_test_innermost_object(objects, px, py) {
                         *selected_object = Some(hit);
                     }
                 }
@@ -305,8 +338,8 @@ impl StudioViewport {
                     PaintTool::Text => {
                         if !is_right && art_rect.contains(pos) {
                             if let Some(prev) = active_text.take() {
-                                if prev.commit_to_artboard(artboard, *color1, *color2) {
-                                    events.artboard_changed = true;
+                                if push_text_as_vector_object(objects, selected_object, &prev) {
+                                    events.object_changed = true;
                                 }
                             }
                             *active_text = Some(TextBoxSession::new(px, py));
@@ -416,17 +449,11 @@ impl StudioViewport {
                             self.overlay_drag = OverlayDrag::MoveShape;
                             self.drag_anchor_px = (px, py);
                         } else {
-                            // Commit previous shape and start dragging a new one
+                            // Commit previous shape as pure vector object and start dragging a new one
                             if let Some(old) = active_shape.take() {
-                                old.commit_to_artboard(
-                                    artboard,
-                                    outline_style,
-                                    fill_style,
-                                    stroke_size,
-                                    *color1,
-                                    *color2,
-                                );
-                                events.artboard_changed = true;
+                                if push_shape_as_vector_object(objects, selected_object, &old, fill_style, stroke_size) {
+                                    events.object_changed = true;
+                                }
                             }
                             if shape_kind != PaintShape::Polygon {
                                 *active_shape = Some(ActiveShapeSession::new(shape_kind, px, py, px, py));
@@ -458,10 +485,7 @@ impl StudioViewport {
                         }
                     }
                     if !started_obj_drag {
-                        if let Some(hit) = (0..objects.len())
-                            .rev()
-                            .find(|&i| objects[i].contains_artboard_pt(px, py))
-                        {
+                        if let Some(hit) = hit_test_innermost_object(objects, px, py) {
                             *selected_object = Some(hit);
                             let obj = &objects[hit];
                             self.overlay_drag = OverlayDrag::MoveObject(hit);
@@ -496,15 +520,9 @@ impl StudioViewport {
                         events.artboard_changed = true;
                     }
                     if let Some(s) = active_shape.take() {
-                        s.commit_to_artboard(
-                            artboard,
-                            outline_style,
-                            fill_style,
-                            stroke_size,
-                            *color1,
-                            *color2,
-                        );
-                        events.artboard_changed = true;
+                        if push_shape_as_vector_object(objects, selected_object, &s, fill_style, stroke_size) {
+                            events.object_changed = true;
+                        }
                     }
                     artboard.push_undo();
                     self.drawing_active = true;
@@ -715,9 +733,23 @@ impl StudioViewport {
                     self.lasso_pts.clear();
                 }
                 OverlayDrag::DragNewShape => {
-                    if let Some(sh) = active_shape.as_mut() {
-                        if sh.kind == PaintShape::Curve && sh.curve_stage == 0 {
-                            sh.curve_stage = 1;
+                    let is_curve = active_shape
+                        .as_ref()
+                        .is_some_and(|sh| sh.kind == PaintShape::Curve);
+                    if is_curve {
+                        if let Some(sh) = active_shape.as_mut() {
+                            if sh.curve_stage == 0 {
+                                sh.curve_stage = 1;
+                            }
+                        }
+                    } else if let Some(sh) = active_shape.take() {
+                        // Immediately commit finished drag-shape as a pure-vector StudioObject
+                        // so you can draw nested circles inside each other seamlessly!
+                        let (b0, b1, b2, b3) = sh.bounds();
+                        if (b2 - b0).abs() >= 3.0 || (b3 - b1).abs() >= 3.0 {
+                            if push_shape_as_vector_object(objects, selected_object, &sh, fill_style, stroke_size) {
+                                events.object_changed = true;
+                            }
                         }
                     }
                 }
@@ -1067,34 +1099,68 @@ impl StudioViewport {
             }
         }
 
-        // Live Interactive Floating Text Box (directly overlaid on the artboard!)
+        // Live Interactive Floating Vector Text Box (directly overlaid on the artboard!)
+        let mut commit_floating_text = false;
+        let mut cancel_floating_text = false;
         if let Some(tb) = active_text.as_mut() {
+            // Live vector preview of the text strokes directly on the canvas as you type!
+            if let Some((doc, tx, ty, _, _)) = tb.to_vector_doc(false) {
+                let preview_stroke = Stroke::new(1.6_f32, Color32::from_rgb(56, 217, 169));
+                for poly in &doc.polylines {
+                    for w in poly.windows(2) {
+                        let p0 = px_to_screen(tx + w[0].x as f32, ty + w[0].y as f32, self.zoom, art_rect);
+                        let p1 = px_to_screen(tx + w[1].x as f32, ty + w[1].y as f32, self.zoom, art_rect);
+                        painter.line_segment([p0, p1], preview_stroke);
+                    }
+                }
+            }
+
             let pos = px_to_screen(tb.x, tb.y, self.zoom, art_rect);
-            let box_w = (tb.width * self.zoom).clamp(140.0, 520.0);
-            let box_h = (tb.height * self.zoom).clamp(52.0, 280.0);
+            let box_w = (tb.width * self.zoom).clamp(240.0, 460.0);
             let area_id = ui.id().with("studio_live_text_box");
 
             egui::Area::new(area_id)
-                .fixed_pos(pos)
+                .fixed_pos(Pos2::new(pos.x, (pos.y - 76.0).max(art_rect.top())))
                 .order(egui::Order::Foreground)
                 .show(ctx, |ui| {
-                    let bg = if tb.opaque_bg {
-                        *color2
-                    } else {
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 210)
-                    };
                     egui::Frame::new()
-                        .fill(bg)
-                        .stroke(Stroke::new(1.4_f32, Color32::from_rgb(40, 145, 255)))
-                        .inner_margin(egui::Margin::same(4))
+                        .fill(Color32::from_rgb(20, 27, 36))
+                        .stroke(Stroke::new(1.5_f32, Color32::from_rgb(60, 165, 255)))
+                        .corner_radius(5.0)
+                        .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
                             ui.set_min_width(box_w);
-                            ui.set_min_height(box_h);
+                            ui.horizontal(|ui| {
+                                egui::ComboBox::from_id_salt("floating_text_font")
+                                    .selected_text(tb.font.label())
+                                    .width(155.0)
+                                    .show_ui(ui, |ui| {
+                                        for f in crate::sketch::SketchFont::ALL {
+                                            ui.selectable_value(&mut tb.font, f, f.label());
+                                        }
+                                    });
+                                ui.add(
+                                    egui::DragValue::new(&mut tb.font_size_px)
+                                        .range(10.0..=180.0)
+                                        .speed(1.0)
+                                        .suffix("px"),
+                                );
+                                if ui
+                                    .button(RichText::new("Done").strong().color(Color32::from_rgb(80, 230, 150)))
+                                    .on_hover_text("Place pure-vector text (Ctrl+Enter)")
+                                    .clicked()
+                                {
+                                    commit_floating_text = true;
+                                }
+                                if ui.small_button("X").on_hover_text("Cancel (Esc)").clicked() {
+                                    cancel_floating_text = true;
+                                }
+                            });
+                            ui.add_space(3.0);
                             let resp = ui.add(
                                 TextEdit::multiline(&mut tb.text)
-                                    .hint_text("Type text here...")
-                                    .text_color(*color1)
-                                    .frame(false)
+                                    .hint_text("Type text here (live vector preview)...")
+                                    .desired_rows(2)
                                     .desired_width(box_w),
                             );
                             if !resp.has_focus() {
@@ -1102,6 +1168,15 @@ impl StudioViewport {
                             }
                         });
                 });
+        }
+        if commit_floating_text {
+            if let Some(tb) = active_text.take() {
+                if push_text_as_vector_object(objects, selected_object, &tb) {
+                    events.object_changed = true;
+                }
+            }
+        } else if cancel_floating_text {
+            *active_text = None;
         }
 
         // === DARK-MODE STUDIO RULERS ===

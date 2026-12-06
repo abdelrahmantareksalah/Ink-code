@@ -20,7 +20,7 @@ use crate::studio::canvas_view::{
 };
 use crate::studio::chunk_renderer::{ChunkRenderer, RasterTileStreamer64, TOTAL_GRID_SQUARES};
 use crate::studio::objects::{draw_object_inspector, StudioObject};
-use crate::studio::ribbon::draw_paint_ribbon;
+use crate::studio::ribbon::{draw_inkscape_toolbox, draw_paint_ribbon};
 use crate::studio::selection::{FloatingSelection, ResizeSkewDialog};
 use crate::studio::shapes::ActiveShapeSession;
 use crate::studio::text_tool::TextBoxSession;
@@ -101,15 +101,15 @@ impl StudioState {
             selected_object: None,
             next_object_id: 1,
             ribbon_tab: PaintRibbonTab::Home,
-            tool: PaintTool::Pencil,
-            previous_tool: PaintTool::Pencil,
+            tool: PaintTool::Select,
+            previous_tool: PaintTool::Select,
             select_mode: SelectMode::Rectangular,
             transparent_selection: false,
             brush_kind: BrushKind::Brush,
-            shape: PaintShape::Rectangle,
+            shape: PaintShape::Oval,
             outline_style: ShapeStyle::Solid,
             fill_style: ShapeStyle::None,
-            stroke_size: 3,
+            stroke_size: 1,
             active_color_slot: ActiveColorSlot::Color1,
             color1: Color32::BLACK,
             color2: Color32::WHITE,
@@ -139,18 +139,24 @@ impl StudioState {
             changed = true;
         }
         if let Some(sh) = self.active_shape.take() {
-            sh.commit_to_artboard(
-                &mut self.artboard,
-                self.outline_style,
-                self.fill_style,
-                self.stroke_size,
-                self.color1,
-                self.color2,
-            );
-            changed = true;
+            let id = self.next_object_id;
+            self.next_object_id += 1;
+            if let Some(obj) =
+                StudioObject::from_shape_session(id, &sh, self.fill_style, self.stroke_size)
+            {
+                self.objects.push(obj);
+                self.selected_object = Some(self.objects.len() - 1);
+                self.live_plotter_tex.mark_dirty();
+                changed = true;
+            }
         }
         if let Some(tb) = self.active_text.take() {
-            if tb.commit_to_artboard(&mut self.artboard, self.color1, self.color2) {
+            let id = self.next_object_id;
+            self.next_object_id += 1;
+            if let Some(obj) = StudioObject::from_text_session(id, &tb) {
+                self.objects.push(obj);
+                self.selected_object = Some(self.objects.len() - 1);
+                self.live_plotter_tex.mark_dirty();
                 changed = true;
             }
         }
@@ -327,6 +333,30 @@ impl StudioState {
 
         // Keyboard shortcuts
         let typing_text = self.active_text.is_some();
+
+        // Inkscape-style single-key tool shortcuts (when not typing in any text box)
+        if !typing_text && !ctx.wants_keyboard_input() {
+            ctx.input(|i| {
+                if !i.modifiers.ctrl && !i.modifiers.alt {
+                    if i.key_pressed(egui::Key::S) {
+                        self.tool = PaintTool::Select;
+                    } else if i.key_pressed(egui::Key::R) {
+                        self.shape = PaintShape::Rectangle;
+                        self.tool = PaintTool::Shape;
+                    } else if i.key_pressed(egui::Key::E) {
+                        self.shape = PaintShape::Oval;
+                        self.tool = PaintTool::Shape;
+                    } else if i.key_pressed(egui::Key::L) {
+                        self.shape = PaintShape::Line;
+                        self.tool = PaintTool::Shape;
+                    } else if i.key_pressed(egui::Key::T) {
+                        self.tool = PaintTool::Text;
+                    } else if i.key_pressed(egui::Key::P) {
+                        self.tool = PaintTool::Pencil;
+                    }
+                }
+            });
+        }
         let (undo_k, redo_k, cut_k, copy_k, paste_k, sel_all_k, del_k, enter_k, esc_k, ctrl_enter_k, resize_k) =
             ctx.input(|i| {
                 let ctrl = i.modifiers.ctrl;
@@ -353,18 +383,28 @@ impl StudioState {
             self.active_shape = None;
             if self.artboard.undo() {
                 need_chunk_sync = true;
+            } else if !self.objects.is_empty() {
+                let removed = self.objects.pop().unwrap();
+                self.raster_streamer.remove_object(removed.id);
+                self.selected_object = None;
+                actions.objects_changed = true;
             }
         }
         if redo_k && self.artboard.redo() {
             need_chunk_sync = true;
         }
         if enter_k && self.commit_all_overlays() {
+            actions.objects_changed = true;
             need_chunk_sync = true;
         }
         if ctrl_enter_k {
             if let Some(tb) = self.active_text.take() {
-                if tb.commit_to_artboard(&mut self.artboard, self.color1, self.color2) {
-                    need_chunk_sync = true;
+                let id = self.next_object_id;
+                self.next_object_id += 1;
+                if let Some(obj) = StudioObject::from_text_session(id, &tb) {
+                    self.objects.push(obj);
+                    self.selected_object = Some(self.objects.len() - 1);
+                    actions.objects_changed = true;
                 }
             }
         }
@@ -586,8 +626,12 @@ impl StudioState {
         }
         if r_act.commit_text {
             if let Some(tb) = self.active_text.take() {
-                if tb.commit_to_artboard(&mut self.artboard, self.color1, self.color2) {
-                    need_chunk_sync = true;
+                let id = self.next_object_id;
+                self.next_object_id += 1;
+                if let Some(obj) = StudioObject::from_text_session(id, &tb) {
+                    self.objects.push(obj);
+                    self.selected_object = Some(self.objects.len() - 1);
+                    actions.objects_changed = true;
                 }
             }
         }
@@ -735,12 +779,9 @@ impl StudioState {
                             self.artboard.height_px,
                         );
                         if obj_act.revectorize_selected {
-                            let is_svg = matches!(
-                                self.objects[idx].kind,
-                                crate::studio::objects::StudioObjectKind::SvgVector { .. }
-                            );
+                            let is_direct_vector = !self.objects[idx].is_raster();
                             self.enqueue_object_64(idx);
-                            if is_svg {
+                            if is_direct_vector {
                                 actions.objects_changed = true;
                             }
                         }
@@ -932,44 +973,58 @@ impl StudioState {
 
         ui.allocate_ui_with_layout(
             egui::vec2(avail_w, body_h),
-            egui::Layout::top_down(egui::Align::Min),
+            egui::Layout::left_to_right(egui::Align::Min),
             |ui| {
-                let ev = self.viewport.draw_canvas(
-                    ctx,
+                // Inkscape-style Vertical Left Toolbox Rail (Cursor at top!)
+                draw_inkscape_toolbox(
                     ui,
-                    &mut self.artboard,
-                    &mut self.objects,
-                    &mut self.selected_object,
-                    self.tool,
-                    self.select_mode,
-                    self.transparent_selection,
-                    self.brush_kind,
-                    self.shape,
-                    self.outline_style,
-                    self.fill_style,
-                    self.stroke_size,
-                    &mut self.color1,
-                    &mut self.color2,
-                    self.show_rulers,
-                    self.show_gridlines,
-                    self.grid_spacing_px,
-                    self.show_vector_overlay,
-                    plotter_tex_id,
-                    &pending_rects,
-                    &mut self.active_selection,
-                    &mut self.active_shape,
-                    &mut self.active_text,
+                    &mut self.tool,
+                    &mut self.previous_tool,
+                    &mut self.shape,
                 );
-                if ev.artboard_changed {
-                    need_chunk_sync = true;
-                }
-                if ev.object_changed {
-                    self.live_plotter_tex.mark_dirty();
-                    actions.objects_changed = true;
-                }
-                if ev.return_to_previous_tool {
-                    self.tool = self.previous_tool;
-                }
+
+                ui.allocate_ui_with_layout(
+                    egui::vec2(ui.available_width(), body_h),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let ev = self.viewport.draw_canvas(
+                            ctx,
+                            ui,
+                            &mut self.artboard,
+                            &mut self.objects,
+                            &mut self.selected_object,
+                            self.tool,
+                            self.select_mode,
+                            self.transparent_selection,
+                            self.brush_kind,
+                            self.shape,
+                            self.outline_style,
+                            self.fill_style,
+                            self.stroke_size,
+                            &mut self.color1,
+                            &mut self.color2,
+                            self.show_rulers,
+                            self.show_gridlines,
+                            self.grid_spacing_px,
+                            self.show_vector_overlay,
+                            plotter_tex_id,
+                            &pending_rects,
+                            &mut self.active_selection,
+                            &mut self.active_shape,
+                            &mut self.active_text,
+                        );
+                        if ev.artboard_changed {
+                            need_chunk_sync = true;
+                        }
+                        if ev.object_changed {
+                            self.live_plotter_tex.mark_dirty();
+                            actions.objects_changed = true;
+                        }
+                        if ev.return_to_previous_tool {
+                            self.tool = self.previous_tool;
+                        }
+                    },
+                );
             },
         );
 

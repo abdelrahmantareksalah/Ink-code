@@ -3,7 +3,11 @@ use std::path::{Path, PathBuf};
 use egui::{Color32, ColorImage, Context, RichText, TextureHandle, TextureOptions, Ui};
 use image::{DynamicImage, GenericImageView};
 
+use crate::sketch::SketchFont;
 use crate::studio::artboard::StudioArtboard;
+use crate::studio::shapes::{build_thick_shape_polylines, ActiveShapeSession};
+use crate::studio::text_tool::{build_vector_text_doc, TextBoxSession};
+use crate::studio::types::{PaintShape, ShapeStyle};
 use crate::svg_io::load_svg_file;
 use crate::types::{Point2, Polyline, VectorDocument, VectorQuality};
 use crate::vectorizer::{LoadedRasterImage, VectorizeSettings};
@@ -20,6 +24,23 @@ pub enum StudioObjectKind {
         quality: VectorQuality,
         fill_shapes: bool,
         hatch_spacing_mm: f64,
+    },
+    VectorShape {
+        shape: PaintShape,
+        base_outline: Vec<Polyline>,
+        border_thickness: u32,
+        fill_shapes: bool,
+        hatch_spacing_px: f64,
+    },
+    VectorText {
+        text: String,
+        font: SketchFont,
+        font_size_px: f32,
+        letter_spacing: f32,
+        italic: bool,
+        underline: bool,
+        strikethrough: bool,
+        fill_outline: bool,
     },
 }
 
@@ -164,15 +185,82 @@ impl StudioObject {
         })
     }
 
+    pub fn from_shape_session(
+        id: u64,
+        session: &ActiveShapeSession,
+        fill_style: ShapeStyle,
+        border_thickness: u32,
+    ) -> Option<Self> {
+        let hatch_spacing_px = 6.0;
+        let thickness = border_thickness.clamp(1, 12);
+        let (doc, x, y, w, h) = session.to_vector_doc(fill_style, thickness, hatch_spacing_px)?;
+        let base_outline = if doc.polylines.is_empty() {
+            Vec::new()
+        } else {
+            vec![doc.polylines[0].clone()]
+        };
+        Some(Self {
+            id,
+            name: session.kind.label().to_string(),
+            visible: true,
+            x,
+            y,
+            width: w,
+            height: h,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            lock_aspect: false,
+            kind: StudioObjectKind::VectorShape {
+                shape: session.kind,
+                base_outline,
+                border_thickness: thickness,
+                fill_shapes: fill_style != ShapeStyle::None,
+                hatch_spacing_px,
+            },
+            vector_doc: doc,
+        })
+    }
+
+    pub fn from_text_session(id: u64, session: &TextBoxSession) -> Option<Self> {
+        let (doc, x, y, w, h) = session.to_vector_doc(false)?;
+        let name = doc.source_name.clone();
+        Some(Self {
+            id,
+            name,
+            visible: true,
+            x,
+            y,
+            width: w,
+            height: h,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            lock_aspect: true,
+            kind: StudioObjectKind::VectorText {
+                text: session.text.clone(),
+                font: session.font,
+                font_size_px: session.font_size_px,
+                letter_spacing: session.letter_spacing,
+                italic: session.italic,
+                underline: session.underline,
+                strikethrough: session.strikethrough,
+                fill_outline: false,
+            },
+            vector_doc: doc,
+        })
+    }
+
     pub fn is_raster(&self) -> bool {
         matches!(self.kind, StudioObjectKind::RasterImage { .. })
     }
 
     pub fn badge(&self) -> &'static str {
-        if self.is_raster() {
-            "IMG"
-        } else {
-            "SVG"
+        match &self.kind {
+            StudioObjectKind::RasterImage { .. } => "IMG",
+            StudioObjectKind::SvgVector { .. } => "SVG",
+            StudioObjectKind::VectorShape { .. } => "SHP",
+            StudioObjectKind::VectorText { .. } => "TXT",
         }
     }
 
@@ -186,7 +274,9 @@ impl StudioObject {
                 let (w, h) = raw_image.dimensions();
                 (w as f32 / (h as f32).max(1.0)).max(0.05)
             }
-            StudioObjectKind::SvgVector { .. } => {
+            StudioObjectKind::SvgVector { .. }
+            | StudioObjectKind::VectorShape { .. }
+            | StudioObjectKind::VectorText { .. } => {
                 if let Some((bmin, bmax)) = self.vector_doc.bounds() {
                     (((bmax.x - bmin.x).max(1.0)) / ((bmax.y - bmin.y).max(1.0))) as f32
                 } else {
@@ -298,18 +388,62 @@ impl StudioObject {
     }
 
     pub fn revectorize_svg_only(&mut self) {
-        if let StudioObjectKind::SvgVector {
-            source_path,
-            quality,
-            fill_shapes,
-            hatch_spacing_mm,
-        } = &mut self.kind
-        {
-            if let Some(path) = source_path {
-                if let Ok(doc) = load_svg_file(path, *quality, *hatch_spacing_mm, *fill_shapes) {
+        match &mut self.kind {
+            StudioObjectKind::SvgVector {
+                source_path,
+                quality,
+                fill_shapes,
+                hatch_spacing_mm,
+            } => {
+                if let Some(path) = source_path {
+                    if let Ok(doc) = load_svg_file(path, *quality, *hatch_spacing_mm, *fill_shapes) {
+                        self.vector_doc = doc;
+                    }
+                }
+            }
+            StudioObjectKind::VectorShape {
+                base_outline,
+                border_thickness,
+                fill_shapes,
+                hatch_spacing_px,
+                ..
+            } => {
+                self.vector_doc.polylines = build_thick_shape_polylines(
+                    base_outline,
+                    self.vector_doc.source_width.max(2.0),
+                    self.vector_doc.source_height.max(2.0),
+                    *border_thickness,
+                    *fill_shapes,
+                    *hatch_spacing_px,
+                );
+            }
+            StudioObjectKind::VectorText {
+                text,
+                font,
+                font_size_px,
+                letter_spacing,
+                italic,
+                underline,
+                strikethrough,
+                fill_outline,
+            } => {
+                if let Some(doc) = build_vector_text_doc(
+                    text,
+                    *font,
+                    *font_size_px,
+                    *letter_spacing,
+                    *italic,
+                    *underline,
+                    *strikethrough,
+                    *fill_outline,
+                ) {
+                    self.name = doc.source_name.clone();
+                    self.width = (doc.source_width as f32).max(12.0);
+                    self.height = (doc.source_height as f32).max(12.0);
                     self.vector_doc = doc;
                 }
             }
+            StudioObjectKind::RasterImage { .. } => {}
         }
     }
 
@@ -326,7 +460,9 @@ impl StudioObject {
                 (loaded.work_width as f64).max(1.0),
                 (loaded.work_height as f64).max(1.0),
             ),
-            StudioObjectKind::SvgVector { .. } => {
+            StudioObjectKind::SvgVector { .. }
+            | StudioObjectKind::VectorShape { .. }
+            | StudioObjectKind::VectorText { .. } => {
                 if let Some((bmin, bmax)) = self.vector_doc.bounds() {
                     (
                         bmin.x,
@@ -393,7 +529,9 @@ impl StudioObject {
                 (loaded.work_width as f64).max(1.0),
                 (loaded.work_height as f64).max(1.0),
             ),
-            StudioObjectKind::SvgVector { .. } => {
+            StudioObjectKind::SvgVector { .. }
+            | StudioObjectKind::VectorShape { .. }
+            | StudioObjectKind::VectorText { .. } => {
                 if let Some((bmin, bmax)) = self.vector_doc.bounds() {
                     (
                         bmin.x,
@@ -479,7 +617,9 @@ impl StudioObject {
                     }
                 }
             }
-            StudioObjectKind::SvgVector { .. } => {
+            StudioObjectKind::SvgVector { .. }
+            | StudioObjectKind::VectorShape { .. }
+            | StudioObjectKind::VectorText { .. } => {
                 let polys = self.mapped_artboard_polylines();
                 for poly in polys {
                     for w in poly.windows(2) {
@@ -676,6 +816,110 @@ pub fn draw_object_inspector(
                     }
                     ui.label(
                         RichText::new(format!("{path_count} paths | {doc_pts} pts"))
+                            .small()
+                            .monospace()
+                            .color(Color32::from_rgb(56, 217, 169)),
+                    );
+                    if changed {
+                        actions.revectorize_selected = true;
+                    }
+                }
+                StudioObjectKind::VectorShape {
+                    shape,
+                    border_thickness,
+                    fill_shapes,
+                    hatch_spacing_px,
+                    ..
+                } => {
+                    let mut changed = false;
+                    ui.label(
+                        RichText::new(format!(
+                            "Pure Vector {} | {path_count} paths | {doc_pts} pts",
+                            shape.label()
+                        ))
+                        .small()
+                        .monospace()
+                        .color(Color32::from_rgb(56, 217, 169)),
+                    );
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(border_thickness, 1..=12)
+                                .text("Border Thickness")
+                                .suffix(" passes"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .checkbox(fill_shapes, "Hatch-Fill Shape (Vector)")
+                        .changed();
+                    if *fill_shapes {
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(hatch_spacing_px, 2.0..=24.0)
+                                    .text("Hatch Spacing")
+                                    .suffix(" px"),
+                            )
+                            .changed();
+                    }
+                    if changed {
+                        actions.revectorize_selected = true;
+                    }
+                }
+                StudioObjectKind::VectorText {
+                    text,
+                    font,
+                    font_size_px,
+                    letter_spacing,
+                    italic,
+                    underline,
+                    strikethrough,
+                    fill_outline,
+                } => {
+                    let mut changed = false;
+                    ui.label(
+                        RichText::new("Live Vector Text Editor")
+                            .small()
+                            .strong()
+                            .color(Color32::from_rgb(241, 196, 15)),
+                    );
+                    changed |= ui
+                        .add(
+                            egui::TextEdit::multiline(text)
+                                .desired_rows(2)
+                                .desired_width(f32::INFINITY)
+                                .hint_text("Type text..."),
+                        )
+                        .changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Font:");
+                        egui::ComboBox::from_id_salt("obj_text_font")
+                            .selected_text(font.label())
+                            .width(ui.available_width() - 8.0)
+                            .show_ui(ui, |ui| {
+                                for f in SketchFont::ALL {
+                                    changed |= ui.selectable_value(font, f, f.label()).changed();
+                                }
+                            });
+                    });
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(font_size_px, 10.0..=180.0)
+                                .text("Size")
+                                .suffix(" px"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(egui::Slider::new(letter_spacing, 0.5..=2.2).text("Spacing"))
+                        .changed();
+                    ui.horizontal_wrapped(|ui| {
+                        changed |= ui.checkbox(italic, "Italic").changed();
+                        changed |= ui.checkbox(underline, "Underline").changed();
+                        changed |= ui.checkbox(strikethrough, "Strike").changed();
+                        if !font.is_single_stroke() {
+                            changed |= ui.checkbox(fill_outline, "Hatch Fill").changed();
+                        }
+                    });
+                    ui.label(
+                        RichText::new(format!("{path_count} strokes | {doc_pts} pts"))
                             .small()
                             .monospace()
                             .color(Color32::from_rgb(56, 217, 169)),
