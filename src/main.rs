@@ -1,6 +1,7 @@
 mod gcode;
 mod grbl;
 mod music;
+mod music_import;
 mod persistence;
 mod sketch;
 mod studio;

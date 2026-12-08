@@ -4,6 +4,7 @@ pub mod left_panel;
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::Instant;
 
 use egui::{Color32, Context, RichText, ScrollArea, TextEdit};
@@ -13,7 +14,12 @@ use crate::gcode::{
     transform_vector_to_bed, FeedRateMode,
 };
 use crate::grbl::{GrblController, MachineStatus};
-use crate::music::{generate_music_gcode, MusicSettings};
+use crate::music::{generate_music_gcode, MusicAxis, MusicSettings};
+use crate::music_import::{
+    export_music_file_to_notes_text, generate_gcode_from_music_file, is_music_file_extension,
+    load_music_file, reanalyze_loaded_audio, LoadedMusicFile, MusicFileKind, MusicGcodeStats,
+    MusicImportOptions, MusicVoiceMode, MUSIC_FILE_EXTENSIONS,
+};
 use crate::persistence::{load_state, save_state, PersistedState, PlotterProfile};
 use crate::studio::{StudioFrameActions, StudioState};
 use crate::svg_io::{export_svg_file, vector_to_svg_string};
@@ -97,6 +103,15 @@ pub struct PlotterApp {
     feed_tool_travel_exact: f64,
     feed_tool_skip_z: bool,
     feed_tool_status: String,
+
+    // Music File -> G-Code converter (MIDI, MP3, WAV, OGG, FLAC, M4A, AAC, RTTTL, TXT)
+    music_file_tool_open: bool,
+    music_import_opts: MusicImportOptions,
+    loaded_music_file: Option<LoadedMusicFile>,
+    music_file_rx: Option<mpsc::Receiver<Result<LoadedMusicFile, String>>>,
+    music_file_status: String,
+    music_preview_stats: Option<MusicGcodeStats>,
+    music_preview_dirty: bool,
 }
 
 impl PlotterApp {
@@ -167,6 +182,53 @@ impl PlotterApp {
             feed_tool_travel_exact: 8000.0,
             feed_tool_skip_z: true,
             feed_tool_status: String::new(),
+            music_file_tool_open: false,
+            music_import_opts: MusicImportOptions::default(),
+            loaded_music_file: None,
+            music_file_rx: None,
+            music_file_status: String::new(),
+            music_preview_stats: None,
+            music_preview_dirty: false,
+        }
+    }
+
+    fn pen_up_gcode(&self) -> String {
+        match self.pen.mechanism {
+            PenMechanism::ZAxis => format!("G90 G0 Z{:.2}", self.pen.z_up_mm),
+            _ => self.pen.pen_up_cmd.clone(),
+        }
+    }
+
+    fn start_loading_music_file(&mut self, path: PathBuf) {
+        let name = path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        self.music_file_tool_open = true;
+        self.music_file_status = format!("Loading & analyzing '{name}'...");
+        self.loaded_music_file = None;
+        self.music_preview_stats = None;
+        self.music_import_opts.selected_track = None;
+
+        let opts = self.music_import_opts.clone();
+        let (tx, rx) = mpsc::channel();
+        self.music_file_rx = Some(rx);
+        std::thread::spawn(move || {
+            let res = load_music_file(&path, &opts);
+            let _ = tx.send(res);
+        });
+    }
+
+    fn pick_music_file_dialog(&mut self) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_title("Choose Music File to Convert to G-Code")
+            .add_filter("All Music Files", MUSIC_FILE_EXTENSIONS)
+            .add_filter("MIDI Files", &["mid", "midi"])
+            .add_filter("Audio Files", &["mp3", "wav", "ogg", "flac", "m4a", "aac"])
+            .add_filter("RTTTL / Text Notes", &["rtttl", "rttl", "txt"])
+            .pick_file()
+        {
+            self.start_loading_music_file(path);
         }
     }
 
@@ -620,7 +682,37 @@ impl eframe::App for PlotterApp {
             }
         }
 
-        // Drag-and-drop PNG/JPEG/SVG/G-code files onto window
+        // Poll background music file loader/analyzer thread
+        if let Some(rx) = &self.music_file_rx {
+            match rx.try_recv() {
+                Ok(Ok(loaded)) => {
+                    let msg = format!(
+                        "Loaded '{}' ({}, {} notes)",
+                        loaded.filename,
+                        loaded.kind.label(),
+                        loaded.notes.len()
+                    );
+                    self.music_file_status = msg.clone();
+                    self.loaded_music_file = Some(loaded);
+                    self.music_preview_dirty = true;
+                    self.music_file_rx = None;
+                    self.set_toast(msg, false);
+                }
+                Ok(Err(e)) => {
+                    self.music_file_status = format!("Error: {e}");
+                    self.music_file_rx = None;
+                    self.set_toast(e, true);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.music_file_rx = None;
+                }
+            }
+        }
+
+        // Drag-and-drop PNG/JPEG/SVG/G-code/Music files onto window
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
                 .dropped_files
@@ -644,6 +736,9 @@ impl eframe::App for PlotterApp {
                     } else {
                         self.load_gcode_or_nc_path(&path);
                     }
+                }
+                other if is_music_file_extension(other) => {
+                    self.start_loading_music_file(path);
                 }
                 _ => {}
             }
@@ -679,6 +774,10 @@ impl eframe::App for PlotterApp {
                     ui.separator();
                     if ui.button("NC Feed Rate Tool...").clicked() {
                         self.feed_tool_open = true;
+                        ui.close_menu();
+                    }
+                    if ui.button("Music File to G-Code...").clicked() {
+                        self.music_file_tool_open = true;
                         ui.close_menu();
                     }
                     ui.separator();
@@ -1259,6 +1358,9 @@ impl eframe::App for PlotterApp {
                                         }
                                     }
                                 }
+                                if actions.open_music_file_tool {
+                                    self.music_file_tool_open = true;
+                                }
                             });
                     });
             }
@@ -1755,6 +1857,582 @@ impl eframe::App for PlotterApp {
                         self.feed_tool_status = msg.clone();
                         self.set_toast(msg, false);
                     }
+                }
+            }
+        }
+
+        // ============================================================
+        // 7. MUSIC FILE -> G-CODE CONVERTER WINDOW
+        // ============================================================
+        if self.music_file_tool_open {
+            let mut open = self.music_file_tool_open;
+            let mut pick_file = false;
+            let mut reanalyze_audio = false;
+            let mut action_load_gcode = false;
+            let mut action_save_gcode = false;
+            let mut action_to_notes = false;
+            let mut action_sing_now = false;
+
+            // Refresh cached G-code preview stats whenever options/file changed
+            if self.music_preview_dirty {
+                if let Some(ref loaded) = self.loaded_music_file {
+                    let pen_up = self.pen_up_gcode();
+                    let (_, stats) = generate_gcode_from_music_file(
+                        loaded,
+                        &self.music_import_opts,
+                        &self.music,
+                        &pen_up,
+                    );
+                    self.music_preview_stats = Some(stats);
+                } else {
+                    self.music_preview_stats = None;
+                }
+                self.music_preview_dirty = false;
+            }
+
+            egui::Window::new("Music File -> G-Code")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_width(500.0)
+                .show(ctx, |ui| {
+                    ui.label(
+                        RichText::new(
+                            "Convert MIDI (.mid/.midi), Audio (.mp3/.wav/.ogg/.flac/.m4a/.aac), RTTTL, or .txt music files into GRBL stepper motor G-code.",
+                        )
+                        .small()
+                        .color(Color32::from_rgb(175, 195, 215)),
+                    );
+                    ui.add_space(6.0);
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.music_file_rx.is_none(),
+                                egui::Button::new(
+                                    RichText::new("Choose Music File...")
+                                        .strong()
+                                        .color(Color32::from_rgb(120, 235, 175)),
+                                ),
+                            )
+                            .clicked()
+                        {
+                            pick_file = true;
+                        }
+                        if self.music_file_rx.is_some() {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Decoding & analyzing audio...")
+                                    .color(Color32::from_rgb(245, 200, 100)),
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("or drag & drop a music file onto the window")
+                                    .small()
+                                    .color(Color32::from_rgb(130, 148, 166)),
+                            );
+                        }
+                    });
+
+                    if !self.music_file_status.is_empty() {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(&self.music_file_status)
+                                .small()
+                                .color(Color32::from_rgb(150, 210, 255)),
+                        );
+                    }
+
+                    if let Some(ref loaded) = self.loaded_music_file {
+                        ui.add_space(6.0);
+                        egui::Frame::group(ui.style())
+                            .fill(Color32::from_rgb(18, 24, 32))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new(&loaded.filename).strong());
+                                    ui.separator();
+                                    ui.label(
+                                        RichText::new(loaded.kind.label())
+                                            .small()
+                                            .color(Color32::from_rgb(120, 220, 165)),
+                                    );
+                                    if loaded.duration_sec > 0.0 {
+                                        let m = (loaded.duration_sec as u64) / 60;
+                                        let s = (loaded.duration_sec as u64) % 60;
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new(format!("Length: {m}:{s:02}"))
+                                                .small(),
+                                        );
+                                    }
+                                    if loaded.kind != MusicFileKind::TextNotes {
+                                        ui.separator();
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "~{:.0} BPM | {} notes",
+                                                loaded.detected_bpm,
+                                                loaded.notes.len()
+                                            ))
+                                            .small(),
+                                        );
+                                    }
+                                });
+                            });
+
+                        // MIDI-specific track selector
+                        if loaded.kind == MusicFileKind::Midi && !loaded.tracks.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label("MIDI Track:");
+                                let selected_label = match self.music_import_opts.selected_track {
+                                    None => "All Melodic Tracks (Auto)".to_string(),
+                                    Some(idx) => loaded
+                                        .tracks
+                                        .iter()
+                                        .find(|t| t.index == idx)
+                                        .map(|t| format!("{} ({} notes)", t.name, t.note_count))
+                                        .unwrap_or_else(|| format!("Track {}", idx + 1)),
+                                };
+                                egui::ComboBox::from_id_salt("music_midi_track_combo")
+                                    .selected_text(selected_label)
+                                    .width(240.0)
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.music_import_opts.selected_track,
+                                                None,
+                                                "All Melodic Tracks (Auto)",
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                        for trk in &loaded.tracks {
+                                            let lbl = format!(
+                                                "{} ({} notes){}",
+                                                trk.name,
+                                                trk.note_count,
+                                                if trk.is_percussion { " [Drums]" } else { "" }
+                                            );
+                                            if ui
+                                                .selectable_value(
+                                                    &mut self.music_import_opts.selected_track,
+                                                    Some(trk.index),
+                                                    lbl,
+                                                )
+                                                .changed()
+                                            {
+                                                self.music_preview_dirty = true;
+                                            }
+                                        }
+                                    });
+                                if ui
+                                    .checkbox(
+                                        &mut self.music_import_opts.skip_percussion,
+                                        "Skip Drums (Ch 10)",
+                                    )
+                                    .changed()
+                                {
+                                    self.music_preview_dirty = true;
+                                }
+                            });
+                        }
+
+                        // Audio-specific pitch detection controls
+                        if loaded.kind == MusicFileKind::Audio {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(20, 26, 36))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Audio Pitch Detection (YIN)")
+                                            .small()
+                                            .strong(),
+                                    );
+                                    ui.horizontal(|ui| {
+                                        ui.label("Silence Gate:");
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.music_import_opts.audio_silence_db,
+                                                -50.0..=-14.0,
+                                            )
+                                            .suffix(" dB"),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        ui.label("Min Note Length:");
+                                        ui.add(
+                                            egui::Slider::new(
+                                                &mut self.music_import_opts.audio_min_note_ms,
+                                                30.0..=250.0,
+                                            )
+                                            .suffix(" ms"),
+                                        );
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui.button("Re-analyze Audio").clicked() {
+                                            reanalyze_audio = true;
+                                        }
+                                        ui.label(
+                                            RichText::new(
+                                                "Tip: Pure melodies / vocals / piano work best for audio pitch detection.",
+                                            )
+                                            .small()
+                                            .color(Color32::from_rgb(145, 165, 185)),
+                                        );
+                                    });
+                                });
+                        }
+
+                        // Stepper G-Code conversion settings
+                        if loaded.kind != MusicFileKind::TextNotes {
+                            ui.add_space(6.0);
+                            egui::Frame::group(ui.style())
+                                .fill(Color32::from_rgb(20, 26, 34))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new("Stepper G-Code Options")
+                                            .small()
+                                            .strong(),
+                                    );
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Voices:");
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.music_import_opts.voice_mode,
+                                                MusicVoiceMode::SingleAxis,
+                                                "1-Voice Melody",
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                        if loaded.kind == MusicFileKind::Midi
+                                            && ui
+                                                .selectable_value(
+                                                    &mut self.music_import_opts.voice_mode,
+                                                    MusicVoiceMode::DualAxisXY,
+                                                    "2-Voice X+Y Harmony",
+                                                )
+                                                .on_hover_text(
+                                                    "Plays melody on X and harmony/bass on Y simultaneously!",
+                                                )
+                                                .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                    });
+
+                                    if self.music_import_opts.voice_mode
+                                        == MusicVoiceMode::SingleAxis
+                                    {
+                                        ui.horizontal(|ui| {
+                                            ui.label("Axis:");
+                                            for ax in MusicAxis::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut self.music.axis,
+                                                        ax,
+                                                        ax.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    self.music_preview_dirty = true;
+                                                }
+                                            }
+                                        });
+                                    }
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Transpose:");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut self.music_import_opts.transpose_semitones,
+                                                    -24..=24,
+                                                )
+                                                .suffix(" st"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                        if ui.small_button("-1 Oct").clicked() {
+                                            self.music_import_opts.transpose_semitones =
+                                                (self.music_import_opts.transpose_semitones - 12)
+                                                    .clamp(-24, 24);
+                                            self.music_preview_dirty = true;
+                                        }
+                                        if ui.small_button("0").clicked() {
+                                            self.music_import_opts.transpose_semitones = 0;
+                                            self.music_preview_dirty = true;
+                                        }
+                                        if ui.small_button("+1 Oct").clicked() {
+                                            self.music_import_opts.transpose_semitones =
+                                                (self.music_import_opts.transpose_semitones + 12)
+                                                    .clamp(-24, 24);
+                                            self.music_preview_dirty = true;
+                                        }
+                                    });
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Speed:");
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut self.music_import_opts.speed_scale,
+                                                    0.25..=2.5,
+                                                )
+                                                .suffix("x"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                        if ui.small_button("1x").clicked() {
+                                            self.music_import_opts.speed_scale = 1.0;
+                                            self.music_preview_dirty = true;
+                                        }
+                                    });
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Trim (0=Full):");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.music_import_opts.max_duration_sec,
+                                                )
+                                                .range(0.0..=600.0)
+                                                .speed(1.0)
+                                                .suffix(" s"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                        ui.separator();
+                                        ui.label("Gap:");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.music_import_opts.gap_ms,
+                                                )
+                                                .range(0.0..=80.0)
+                                                .speed(1.0)
+                                                .suffix(" ms"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                    });
+
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("Travel:");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(
+                                                    &mut self.music.max_travel_mm,
+                                                )
+                                                .range(20.0..=250.0)
+                                                .speed(1.0)
+                                                .suffix(" mm"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                        ui.separator();
+                                        ui.label("Steps/mm:");
+                                        if ui
+                                            .add(
+                                                egui::DragValue::new(&mut self.music.steps_per_mm)
+                                                    .range(10.0..=1000.0)
+                                                    .speed(1.0),
+                                            )
+                                            .changed()
+                                        {
+                                            self.music_preview_dirty = true;
+                                        }
+                                    });
+                                });
+                        }
+
+                        if let Some(ref st) = self.music_preview_stats {
+                            ui.add_space(5.0);
+                            let mins = (st.duration_sec as u64) / 60;
+                            let secs = (st.duration_sec as u64) % 60;
+                            let dual_str = if st.dual_voice_events > 0 {
+                                format!(" | {} 2-voice chords", st.dual_voice_events)
+                            } else {
+                                String::new()
+                            };
+                            ui.label(
+                                RichText::new(format!(
+                                    "Output: {} note slices{} | Play time: {}:{:02} | {} G-code lines",
+                                    st.note_events, dual_str, mins, secs, st.gcode_lines
+                                ))
+                                .small()
+                                .color(Color32::from_rgb(120, 235, 175)),
+                            );
+                        }
+
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .button(
+                                    RichText::new("Load into G-Code Editor")
+                                        .strong()
+                                        .color(Color32::from_rgb(130, 225, 175)),
+                                )
+                                .clicked()
+                            {
+                                action_load_gcode = true;
+                            }
+                            if ui.button("Save .gcode / .nc...").clicked() {
+                                action_save_gcode = true;
+                            }
+                            if ui
+                                .button("To Stepper Notes")
+                                .on_hover_text(
+                                    "Load extracted melody into the editable Stepper Music notes box",
+                                )
+                                .clicked()
+                            {
+                                action_to_notes = true;
+                            }
+                            if ui
+                                .add_enabled(
+                                    grbl_state.connected && !grbl_state.streaming,
+                                    egui::Button::new("Sing Now!"),
+                                )
+                                .clicked()
+                            {
+                                action_sing_now = true;
+                            }
+                        });
+                    }
+                });
+
+            self.music_file_tool_open = open;
+
+            if pick_file {
+                self.pick_music_file_dialog();
+            }
+
+            if reanalyze_audio {
+                if let Some(ref mut loaded) = self.loaded_music_file {
+                    reanalyze_loaded_audio(loaded, &self.music_import_opts);
+                    self.music_file_status = format!(
+                        "Re-analyzed '{}': {} notes detected",
+                        loaded.filename,
+                        loaded.notes.len()
+                    );
+                    self.music_preview_dirty = true;
+                }
+            }
+
+            if action_load_gcode {
+                if let Some(ref loaded) = self.loaded_music_file {
+                    let pen_up = self.pen_up_gcode();
+                    let (cmds, stats) = generate_gcode_from_music_file(
+                        loaded,
+                        &self.music_import_opts,
+                        &self.music,
+                        &pen_up,
+                    );
+                    self.gcode_text = cmds.join("\n");
+                    self.gcode_dirty = false;
+                    self.manual_gcode_mode = true;
+                    let (segs, plot_stats) = parse_gcode(&self.gcode_text, &self.pen, &self.bed);
+                    self.segments = segs;
+                    self.stats = plot_stats;
+                    self.loaded_file_label = format!("Music: {}", loaded.filename);
+                    self.workspace = Workspace::Gcode;
+                    self.code_view_mode = CodeViewMode::Gcode;
+                    self.music_file_tool_open = false;
+                    self.set_toast(
+                        format!(
+                            "Converted '{}' -> {} G-code lines ({} notes)",
+                            loaded.filename, stats.gcode_lines, stats.note_events
+                        ),
+                        false,
+                    );
+                }
+            }
+
+            if action_save_gcode {
+                if let Some(ref loaded) = self.loaded_music_file {
+                    let pen_up = self.pen_up_gcode();
+                    let (cmds, stats) = generate_gcode_from_music_file(
+                        loaded,
+                        &self.music_import_opts,
+                        &self.music,
+                        &pen_up,
+                    );
+                    let stem = loaded
+                        .path
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("music");
+                    let default_name = format!("{stem}_stepper.gcode");
+                    let mut dlg = rfd::FileDialog::new()
+                        .set_title("Save Stepper Music G-Code")
+                        .set_file_name(&default_name)
+                        .add_filter("G-Code (.gcode)", &["gcode"])
+                        .add_filter("NC File (.nc)", &["nc"]);
+                    if let Some(parent) = loaded.path.parent() {
+                        dlg = dlg.set_directory(parent);
+                    }
+                    if let Some(out_path) = dlg.save_file() {
+                        match fs::write(&out_path, cmds.join("\n")) {
+                            Ok(()) => {
+                                let msg = format!(
+                                    "Saved {} G-code lines to '{}'",
+                                    stats.gcode_lines,
+                                    out_path
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("music.gcode")
+                                );
+                                self.music_file_status = msg.clone();
+                                self.set_toast(msg, false);
+                            }
+                            Err(e) => {
+                                let msg = format!("Failed to save G-code: {e}");
+                                self.music_file_status = msg.clone();
+                                self.set_toast(msg, true);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if action_to_notes {
+                if let Some(ref loaded) = self.loaded_music_file {
+                    let notes_text =
+                        export_music_file_to_notes_text(loaded, &self.music_import_opts);
+                    self.music.notes_text = notes_text;
+                    self.music.bpm =
+                        (loaded.detected_bpm * self.music_import_opts.speed_scale).clamp(60.0, 240.0)
+                            as u32;
+                    let msg = format!("Loaded notes from '{}' into Stepper Music", loaded.filename);
+                    self.music_file_status = msg.clone();
+                    self.set_toast(msg, false);
+                }
+            }
+
+            if action_sing_now {
+                if let Some(ref loaded) = self.loaded_music_file {
+                    let pen_up = self.pen_up_gcode();
+                    let (cmds, _) = generate_gcode_from_music_file(
+                        loaded,
+                        &self.music_import_opts,
+                        &self.music,
+                        &pen_up,
+                    );
+                    self.grbl.send_batch(cmds);
+                    self.set_toast(format!("Singing '{}'!", loaded.filename), false);
                 }
             }
         }

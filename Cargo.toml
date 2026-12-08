@@ -10,6 +10,7 @@ egui = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
 rfd = "0.15"
 serialport = "4.7"
+symphonia = { version = "0.5", features = ["mp3", "pcm", "wav", "ogg", "vorbis", "flac", "aac", "isomp4"] }
 usvg = "0.45"
 
 [profile.release]

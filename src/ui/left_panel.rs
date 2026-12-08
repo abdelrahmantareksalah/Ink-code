@@ -26,6 +26,7 @@ pub struct MachinePanelActions {
     pub play_music: bool,
     pub load_music_to_editor: bool,
     pub load_music_txt: bool,
+    pub open_music_file_tool: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -861,6 +862,19 @@ pub fn draw_machine_setup_panel(
                         }
                         if icon_button(ui, Icon::FolderOpen, "Load .txt").clicked() {
                             actions.load_music_txt = true;
+                        }
+                        if ui
+                            .button(
+                                RichText::new("Music File -> G-Code...")
+                                    .strong()
+                                    .color(Color32::from_rgb(120, 235, 175)),
+                            )
+                            .on_hover_text(
+                                "Convert MIDI (.mid), MP3, WAV, OGG, FLAC, M4A, or RTTTL music files directly into stepper G-code",
+                            )
+                            .clicked()
+                        {
+                            actions.open_music_file_tool = true;
                         }
                         if ui
                             .button(
