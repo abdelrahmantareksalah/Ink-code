@@ -5,6 +5,7 @@ mod persistence;
 mod sketch;
 mod studio;
 mod svg_io;
+mod twin_bridge;
 mod types;
 mod ui;
 mod vectorizer;
