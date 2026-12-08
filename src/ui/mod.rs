@@ -17,7 +17,6 @@ use crate::music::{generate_music_gcode, MusicSettings};
 use crate::persistence::{load_state, save_state, PersistedState, PlotterProfile};
 use crate::studio::{StudioFrameActions, StudioState};
 use crate::svg_io::{export_svg_file, vector_to_svg_string};
-use crate::twin_bridge::TwinBridge;
 use crate::types::{
     BedSettings, PaperPreset, PenMechanism, PenSettings, PlotStats, ToolpathSegment,
     TransformSettings, VectorDocument,
@@ -44,10 +43,8 @@ enum CodeViewMode {
 }
 
 pub struct PlotterApp {
-    // Hardware / GRBL & Digital Twin Bridge
+    // Hardware / GRBL
     grbl: GrblController,
-    twin_bridge: TwinBridge,
-    last_twin_pub: Instant,
     available_ports: Vec<String>,
     selected_port: String,
     baud_rate: u32,
@@ -117,8 +114,6 @@ impl PlotterApp {
 
         Self {
             grbl: GrblController::new(),
-            twin_bridge: TwinBridge::new(),
-            last_twin_pub: Instant::now(),
             available_ports: ports,
             selected_port,
             baud_rate: if saved.last_baud > 0 {
@@ -270,8 +265,6 @@ impl PlotterApp {
                 ..Default::default()
             };
             self.gcode_dirty = false;
-            self.twin_bridge
-                .update_job(&self.bed, &self.loaded_file_label, &self.segments, &self.stats);
             return;
         }
 
@@ -291,8 +284,6 @@ impl PlotterApp {
         self.stats = stats;
         self.gcode_dirty = false;
         self.manual_gcode_mode = false;
-        self.twin_bridge
-            .update_job(&self.bed, &self.loaded_file_label, &self.segments, &self.stats);
     }
 
     fn paste_file_into_studio(&mut self, ctx: &Context) {
@@ -446,8 +437,6 @@ impl PlotterApp {
         self.stats = stats;
         self.gcode_dirty = false;
         self.manual_gcode_mode = true;
-        self.twin_bridge
-            .update_job(&self.bed, &self.loaded_file_label, &self.segments, &self.stats);
         self.set_toast("Applied edited G-Code to preview.", false);
     }
 
@@ -559,31 +548,9 @@ impl eframe::App for PlotterApp {
             self.last_known_mpos = grbl_state.mpos;
         }
         if grbl_state.connected || grbl_state.streaming {
-            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+            ctx.request_repaint_after(std::time::Duration::from_millis(80));
         } else {
-            ctx.request_repaint_after(std::time::Duration::from_millis(500));
-        }
-
-        // Stream live pen movement, pen-down state & timing to CNC Digital Twin (25 Hz)
-        if self.last_twin_pub.elapsed() >= std::time::Duration::from_millis(40) {
-            self.last_twin_pub = Instant::now();
-            let pos = if grbl_state.streaming {
-                grbl_state.cmd_pos
-            } else {
-                grbl_state.mpos
-            };
-            self.twin_bridge.publish_live(
-                pos,
-                grbl_state.pen_down,
-                grbl_state.feed_rate,
-                grbl_state.streaming,
-                grbl_state.paused,
-                grbl_state.stream_sent,
-                grbl_state.stream_total,
-                grbl_state.stream_elapsed_sec,
-                self.stats.estimated_seconds,
-                grbl_state.status.label(),
-            );
+            ctx.request_repaint_after(std::time::Duration::from_millis(1500));
         }
 
         // Poll any background Studio chunk rendering even if user switched to Control/G-Code
@@ -979,26 +946,6 @@ impl eframe::App for PlotterApp {
                                 grbl_state.stream_sent, grbl_state.stream_total
                             )),
                     );
-                }
-
-                // Live Digital Twin Bridge status badge
-                ui.separator();
-                let twin_clients = self.twin_bridge.client_count();
-                if twin_clients > 0 {
-                    ui.label(
-                        RichText::new(format!("● Twin Linked ({twin_clients})"))
-                            .small()
-                            .strong()
-                            .color(Color32::from_rgb(56, 217, 169)),
-                    )
-                    .on_hover_text("Streaming perfect toolpath & live pen timing to CNC Digital Twin (127.0.0.1:47891)");
-                } else {
-                    ui.label(
-                        RichText::new("Twin: Ready")
-                            .small()
-                            .color(Color32::from_rgb(120, 134, 150)),
-                    )
-                    .on_hover_text("Open CNC CoreXY A3 Digital Twin to auto-connect on 127.0.0.1:47891");
                 }
 
                 // Render toast strictly inside leftover space with truncation (NEVER overlaps stats!)
