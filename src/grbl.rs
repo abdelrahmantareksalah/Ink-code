@@ -57,12 +57,15 @@ pub struct GrblSharedState {
     pub status: MachineStatus,
     pub mpos: [f64; 3],
     pub wpos: [f64; 3],
+    pub cmd_pos: [f64; 3],
+    pub pen_down: bool,
     pub feed_rate: f64,
     pub limit_pins: String,
     pub streaming: bool,
     pub paused: bool,
     pub stream_sent: usize,
     pub stream_total: usize,
+    pub stream_elapsed_sec: f64,
     pub logs: Vec<ConsoleEntry>,
 }
 
@@ -75,12 +78,15 @@ impl Default for GrblSharedState {
             status: MachineStatus::Disconnected,
             mpos: [0.0; 3],
             wpos: [0.0; 3],
+            cmd_pos: [0.0; 3],
+            pen_down: false,
             feed_rate: 0.0,
             limit_pins: String::new(),
             streaming: false,
             paused: false,
             stream_sent: 0,
             stream_total: 0,
+            stream_elapsed_sec: 0.0,
             logs: vec![ConsoleEntry {
                 direction: LogDirection::Info,
                 message: "Ink Code ready. Select COM port & Connect, or open PNG/JPEG/SVG/G-Code.".into(),
@@ -211,6 +217,7 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
     let mut paused = false;
     let mut awaiting_ok = false;
     let mut last_poll = Instant::now();
+    let mut stream_start: Option<Instant> = None;
 
     loop {
         // 1. Drain any incoming UI commands
@@ -287,6 +294,7 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
                         } else {
                             let _ = p.flush();
                             if let Ok(mut s) = state.lock() {
+                                update_commanded_state(&mut s, &clean);
                                 s.push_log(LogDirection::Tx, clean);
                             }
                         }
@@ -345,11 +353,13 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
                     streaming = !stream_queue.is_empty();
                     paused = false;
                     awaiting_ok = false;
+                    stream_start = if streaming { Some(Instant::now()) } else { None };
                     if let Ok(mut s) = state.lock() {
                         s.streaming = streaming;
                         s.paused = false;
                         s.stream_sent = 0;
                         s.stream_total = stream_queue.len();
+                        s.stream_elapsed_sec = 0.0;
                         s.push_log(
                             LogDirection::Info,
                             format!("Started streaming {} G-code lines...", stream_queue.len()),
@@ -399,7 +409,11 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
                         awaiting_ok = true;
                         stream_idx += 1;
                         if let Ok(mut s) = state.lock() {
+                            update_commanded_state(&mut s, line);
                             s.stream_sent = stream_idx;
+                            if let Some(t0) = stream_start {
+                                s.stream_elapsed_sec = t0.elapsed().as_secs_f64();
+                            }
                             if stream_idx <= 40 || stream_idx % 25 == 0 || stream_idx == stream_queue.len() {
                                 s.push_log(LogDirection::Tx, line.clone());
                             }
@@ -525,4 +539,53 @@ fn parse_xyz(coords: &str) -> Option<[f64; 3]> {
         vals[i] = part.parse::<f64>().ok()?;
     }
     Some(vals)
+}
+
+/// Track commanded pen position, pen-down state, and feed rate from dispatched G-code lines
+/// so the Digital Twin receives exact timing & pen movement synchronization.
+fn update_commanded_state(s: &mut GrblSharedState, line: &str) {
+    let upper = line.to_ascii_uppercase();
+    let mut is_g0 = false;
+    let mut is_g1 = false;
+    let mut is_m3 = false;
+    let mut is_m5 = false;
+    let mut s_val: Option<f64> = None;
+    let mut z_val: Option<f64> = None;
+
+    for tok in upper.split_whitespace() {
+        if tok == "G0" || tok == "G00" {
+            is_g0 = true;
+        } else if tok == "G1" || tok == "G01" {
+            is_g1 = true;
+        } else if tok == "M3" || tok == "M03" {
+            is_m3 = true;
+        } else if tok == "M5" || tok == "M05" {
+            is_m5 = true;
+        } else if let Some(v) = tok.strip_prefix('X').and_then(|n| n.parse::<f64>().ok()) {
+            s.cmd_pos[0] = v;
+        } else if let Some(v) = tok.strip_prefix('Y').and_then(|n| n.parse::<f64>().ok()) {
+            s.cmd_pos[1] = v;
+        } else if let Some(v) = tok.strip_prefix('Z').and_then(|n| n.parse::<f64>().ok()) {
+            s.cmd_pos[2] = v;
+            z_val = Some(v);
+        } else if let Some(v) = tok.strip_prefix('S').and_then(|n| n.parse::<f64>().ok()) {
+            s_val = Some(v);
+        } else if let Some(v) = tok.strip_prefix('F').and_then(|n| n.parse::<f64>().ok()) {
+            s.feed_rate = v;
+        }
+    }
+
+    if is_m5 {
+        s.pen_down = false;
+    } else if is_m3 {
+        if let Some(sv) = s_val {
+            s.pen_down = sv > 1.0;
+        }
+    } else if let Some(zv) = z_val {
+        s.pen_down = zv <= 0.1;
+    } else if is_g0 {
+        s.pen_down = false;
+    } else if is_g1 {
+        s.pen_down = true;
+    }
 }
