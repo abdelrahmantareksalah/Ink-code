@@ -7,7 +7,7 @@ use std::thread;
 use crate::studio::artboard::StudioArtboard;
 use crate::types::{Point2, Polyline, VectorDocument};
 use crate::vectorizer::{
-    vectorize_luma_tile, LoadedRasterImage, TileGlobalContext, VectorizeSettings,
+    vectorize_luma_tile, LoadedRasterImage, PlotColorMode, TileGlobalContext, VectorizeSettings,
 };
 
 /// Exact 16×16 = 256 squares grid for progressive bit-by-bit background rendering!
@@ -321,14 +321,21 @@ impl ChunkRenderer {
 
             let mut luma = Vec::with_capacity(buf_w * buf_h);
             let stride = ab.width_px as usize;
+            let is_pure_bw = settings.color_mode == PlotColorMode::PureBW;
             for py in y0..y1 {
                 let row = (py as usize) * stride;
                 for px in x0..x1 {
                     let i = (row + px as usize) * 4;
-                    let r = ab.pixels[i] as f32;
-                    let g = ab.pixels[i + 1] as f32;
-                    let b = ab.pixels[i + 2] as f32;
-                    let y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 255.0) as u8;
+                    let a = ab.pixels[i + 3] as f32 / 255.0;
+                    let r = ab.pixels[i] as f32 * a + 255.0 * (1.0 - a);
+                    let g = ab.pixels[i + 1] as f32 * a + 255.0 * (1.0 - a);
+                    let b = ab.pixels[i + 2] as f32 * a + 255.0 * (1.0 - a);
+                    let y = if is_pure_bw {
+                        // Pure B&W: convert every color to black first via min(R, G, B)
+                        r.min(g).min(b).clamp(0.0, 255.0) as u8
+                    } else {
+                        (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 255.0) as u8
+                    };
                     luma.push(y);
                 }
             }
@@ -515,10 +522,15 @@ impl RasterTileStreamer64 {
             let buf_h = (y1 - y0) as usize;
 
             let mut luma = Vec::with_capacity(buf_w * buf_h);
+            let src_luma = if settings.color_mode == PlotColorMode::PureBW {
+                &loaded.bw_luma
+            } else {
+                &loaded.base_luma
+            };
             for py in y0..y1 {
                 let row = (py as usize) * stride;
                 for px in x0..x1 {
-                    luma.push(loaded.base_luma[row + px as usize]);
+                    luma.push(src_luma[row + px as usize]);
                 }
             }
 
@@ -684,7 +696,6 @@ fn hash_settings(s: &VectorizeSettings) -> u64 {
     mix(&mut h, (s.min_path_length_px * 10.0) as u64);
     mix(&mut h, (s.hatch_spacing_px * 10.0) as u64);
     mix(&mut h, ((s.hatch_angle_deg + 180.0) * 10.0) as u64);
-    mix(&mut h, s.fill_outlines as u64);
     mix(&mut h, (s.spiral_spacing_px * 10.0) as u64);
     mix(&mut h, (s.spiral_amplitude * 100.0) as u64);
     mix(&mut h, (s.spiral_frequency * 100.0) as u64);

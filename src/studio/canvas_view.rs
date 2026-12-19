@@ -1784,25 +1784,6 @@ pub fn draw_studio_vector_settings(
                                 .text("Hatch Angle"),
                         )
                         .changed();
-                } else if vec_settings.mode == VectorizeMode::CrossHatchShading {
-                    changed |= ui
-                        .add(
-                            egui::Slider::new(&mut vec_settings.hatch_spacing_px, 2.5..=22.0)
-                                .text("Hatch Gap"),
-                        )
-                        .changed();
-                } else if vec_settings.mode == VectorizeMode::OutlineContours {
-                    changed |= ui
-                        .checkbox(&mut vec_settings.fill_outlines, "Add Solid Hatch Fill")
-                        .changed();
-                    if vec_settings.fill_outlines {
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut vec_settings.hatch_spacing_px, 2.0..=22.0)
-                                    .text("Fill Spacing"),
-                            )
-                            .changed();
-                    }
                 }
             }
         }

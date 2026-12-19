@@ -132,18 +132,16 @@ pub enum VectorizeMode {
     EdgeTrace,
     CenterlineSkeleton,
     HorizontalHatch,
-    CrossHatchShading,
     Spiral,
 }
 
 #[allow(dead_code)]
 impl VectorizeMode {
-    pub const ALL: [VectorizeMode; 6] = [
+    pub const ALL: [VectorizeMode; 5] = [
         VectorizeMode::OutlineContours,
         VectorizeMode::EdgeTrace,
         VectorizeMode::CenterlineSkeleton,
         VectorizeMode::HorizontalHatch,
-        VectorizeMode::CrossHatchShading,
         VectorizeMode::Spiral,
     ];
 
@@ -153,18 +151,16 @@ impl VectorizeMode {
             VectorizeMode::EdgeTrace => "Edge Trace (Line Art)",
             VectorizeMode::CenterlineSkeleton => "Centerline (Single-Stroke)",
             VectorizeMode::HorizontalHatch => "Line-to-Line (Scanline Hatch)",
-            VectorizeMode::CrossHatchShading => "Cross-Hatch Shading (Photo)",
             VectorizeMode::Spiral => "Spiral Drawing (Modulated)",
         }
     }
 
     pub fn description(self) -> &'static str {
         match self {
-            VectorizeMode::OutlineContours => "Traces sharp outlines around dark regions (great for logos, icons, text).",
+            VectorizeMode::OutlineContours => "Turns all colors to solid black first, then traces crisp outlines around shapes (great for logos, icons, text).",
             VectorizeMode::EdgeTrace => "Extracts Sobel edges with hysteresis for crisp sketches and technical drawings.",
             VectorizeMode::CenterlineSkeleton => "Thins strokes to 1px centerlines for single-pass pen drawing.",
             VectorizeMode::HorizontalHatch => "LaserGRBL-style parallel line-to-line hatching for filled shapes and silhouettes.",
-            VectorizeMode::CrossHatchShading => "Multi-angle (0/45/-45/90 deg) tonal hatching for portraits and photos.",
             VectorizeMode::Spiral => "Radiating Archimedean spiral with darkness-modulated pen waves.",
         }
     }
@@ -228,8 +224,6 @@ pub struct VectorizeSettings {
     pub hatch_spacing_px: f64,
     /// Scanline angle in degrees (-90..=90) for Line-to-Line Hatch
     pub hatch_angle_deg: f32,
-    /// Also hatch-fill inside Outline Contours
-    pub fill_outlines: bool,
     /// Archimedean spiral turn spacing in pixels (3.0..=24.0)
     pub spiral_spacing_px: f64,
     /// Spiral wave modulation amplitude as fraction of spiral spacing (0.15..=0.95)
@@ -312,7 +306,6 @@ impl Default for VectorizeSettings {
             min_path_length_px: 3.0,
             hatch_spacing_px: 5.0,
             hatch_angle_deg: 0.0,
-            fill_outlines: false,
             spiral_spacing_px: 7.5,
             spiral_amplitude: 0.48,
             spiral_frequency: 1.15,
@@ -332,6 +325,8 @@ pub struct LoadedRasterImage {
     pub work_height: u32,
     /// Working grayscale luma [0..255], row-major (work_width * work_height)
     pub base_luma: Vec<u8>,
+    /// Pure B&W color-to-black luma [0..255]: min(R,G,B) so every non-white color becomes black first
+    pub bw_luma: Vec<u8>,
     /// RGBA thumbnail for UI display (max 360px)
     pub preview_orig_rgba: RgbaImage,
 }
@@ -364,15 +359,19 @@ impl LoadedRasterImage {
         let rgba_work = work_img.to_rgba8();
         let (work_w, work_h) = rgba_work.dimensions();
 
-        // Alpha-composite onto white paper background before computing luminance
+        // Alpha-composite onto white paper background before computing luminance & Pure B&W color-to-black mask
         let mut base_luma = Vec::with_capacity((work_w * work_h) as usize);
+        let mut bw_luma = Vec::with_capacity((work_w * work_h) as usize);
         for px in rgba_work.pixels() {
             let a = px[3] as f32 / 255.0;
             let r = px[0] as f32 * a + 255.0 * (1.0 - a);
             let g = px[1] as f32 * a + 255.0 * (1.0 - a);
             let b = px[2] as f32 * a + 255.0 * (1.0 - a);
             let y = (0.299 * r + 0.587 * g + 0.114 * b).clamp(0.0, 255.0) as u8;
+            // Any color (even bright yellow/cyan/pink) has a low min(R,G,B), turning it black first!
+            let min_rgb = r.min(g).min(b).clamp(0.0, 255.0) as u8;
             base_luma.push(y);
+            bw_luma.push(min_rgb);
         }
 
         let preview_orig_rgba = work_img
@@ -386,14 +385,20 @@ impl LoadedRasterImage {
             work_width: work_w,
             work_height: work_h,
             base_luma,
+            bw_luma,
             preview_orig_rgba,
         }
     }
 
     /// Compute optimal binary threshold using Otsu's method.
     pub fn compute_otsu_threshold(&self, settings: &VectorizeSettings) -> u8 {
+        let src = if settings.color_mode == PlotColorMode::PureBW {
+            &self.bw_luma
+        } else {
+            &self.base_luma
+        };
         let luma = preprocess_luma(
-            &self.base_luma,
+            src,
             self.work_width as usize,
             self.work_height as usize,
             settings,
@@ -405,32 +410,21 @@ impl LoadedRasterImage {
     pub fn generate_processed_preview(&self, settings: &VectorizeSettings) -> RgbaImage {
         let w = self.work_width as usize;
         let h = self.work_height as usize;
-        let luma = preprocess_luma(&self.base_luma, w, h, settings);
+        let src = if settings.color_mode == PlotColorMode::PureBW {
+            &self.bw_luma
+        } else {
+            &self.base_luma
+        };
+        let luma = preprocess_luma(src, w, h, settings);
 
         let mut full = RgbaImage::new(self.work_width, self.work_height);
         for y in 0..h {
             for x in 0..w {
                 let v = luma[y * w + x];
-                let px = match settings.mode {
-                    VectorizeMode::CrossHatchShading => {
-                        let q = if v < settings.threshold / 3 {
-                            30
-                        } else if v < (settings.threshold as u16 * 2 / 3) as u8 {
-                            95
-                        } else if v < settings.threshold {
-                            165
-                        } else {
-                            245
-                        };
-                        [q, q, q, 255]
-                    }
-                    _ => {
-                        if v < settings.threshold {
-                            [20, 28, 36, 255]
-                        } else {
-                            [242, 244, 248, 255]
-                        }
-                    }
+                let px = if v < settings.threshold {
+                    [20, 28, 36, 255]
+                } else {
+                    [242, 244, 248, 255]
                 };
                 full.put_pixel(x as u32, y as u32, image::Rgba(px));
             }
@@ -502,7 +496,7 @@ pub fn vectorize_luma_tile(
         (base_luma[..w * h].to_vec(), w, h, 1.0_f64)
     };
 
-    let luma = preprocess_luma(&work_luma, ww, wh, settings);
+    let mut luma = preprocess_luma(&work_luma, ww, wh, settings);
     let q_space = settings.quality.spacing_scale();
     let eff_hatch_spacing = ((settings.hatch_spacing_px * q_space) / coord_scale).max(1.6);
 
@@ -520,49 +514,31 @@ pub fn vectorize_luma_tile(
                     true,
                 )
             } else {
+                // Make every colored/non-white pixel solid black (0) and background white (255) FIRST
+                for v in &mut luma {
+                    *v = if *v < settings.threshold { 0 } else { 255 };
+                }
                 let polys = match settings.mode {
                     VectorizeMode::OutlineContours => {
-                        let mut p = trace_marching_squares(&luma, ww, wh, settings.threshold);
-                        if settings.fill_outlines {
-                            let mut fills = generate_angled_hatch(
-                                &luma,
-                                ww,
-                                wh,
-                                settings.threshold,
-                                eff_hatch_spacing,
-                                settings.hatch_angle_deg as f64,
-                            );
-                            p.append(&mut fills);
-                        }
-                        p
+                        trace_marching_squares(&luma, ww, wh, 128)
                     }
                     VectorizeMode::EdgeTrace => {
-                        trace_sobel_edges(&luma, ww, wh, settings.threshold)
+                        trace_sobel_edges(&luma, ww, wh, 128)
                     }
                     VectorizeMode::CenterlineSkeleton => {
-                        trace_centerline_skeleton(&luma, ww, wh, settings.threshold)
+                        trace_centerline_skeleton(&luma, ww, wh, 128)
                     }
                     VectorizeMode::HorizontalHatch => generate_angled_hatch(
                         &luma,
                         ww,
                         wh,
-                        settings.threshold,
+                        128,
                         eff_hatch_spacing,
                         settings.hatch_angle_deg as f64,
                     ),
-                    VectorizeMode::CrossHatchShading => generate_cross_hatch(
-                        &luma,
-                        ww,
-                        wh,
-                        settings.threshold,
-                        eff_hatch_spacing.max(2.0),
-                    ),
                     VectorizeMode::Spiral => unreachable!(),
                 };
-                let is_hatch = matches!(
-                    settings.mode,
-                    VectorizeMode::HorizontalHatch | VectorizeMode::CrossHatchShading
-                );
+                let is_hatch = matches!(settings.mode, VectorizeMode::HorizontalHatch);
                 (polys, is_hatch, is_hatch)
             }
         }
@@ -630,7 +606,12 @@ pub fn vectorize_luma_tile(
 pub fn vectorize_image(image: &LoadedRasterImage, settings: &VectorizeSettings) -> VectorDocument {
     let w = image.work_width as usize;
     let h = image.work_height as usize;
-    let cleaned = vectorize_luma_chunk(&image.base_luma, w, h, settings);
+    let src = if settings.color_mode == PlotColorMode::PureBW {
+        &image.bw_luma
+    } else {
+        &image.base_luma
+    };
+    let cleaned = vectorize_luma_chunk(src, w, h, settings);
 
     VectorDocument {
         polylines: cleaned,
@@ -1648,90 +1629,6 @@ fn generate_spiral_drawing(
     polylines
 }
 
-/// Mode 5: Multi-angle tonal cross-hatching (0°, 45°, -45°, 90°) for grayscale photos.
-fn generate_cross_hatch(
-    luma: &[u8],
-    w: usize,
-    h: usize,
-    threshold: u8,
-    spacing_px: f64,
-) -> Vec<Polyline> {
-    let t = threshold.max(30) as f64;
-    let layers: [(f64, u8); 4] = [
-        (0.0, t as u8),
-        (45.0, (t * 0.72) as u8),
-        (-45.0, (t * 0.48) as u8),
-        (90.0, (t * 0.25) as u8),
-    ];
-
-    let mut result = Vec::new();
-    let step = spacing_px.max(2.5);
-    let diag = (w as f64).hypot(h as f64);
-    let cx = w as f64 * 0.5;
-    let cy = h as f64 * 0.5;
-
-    for (angle_deg, layer_thresh) in layers {
-        let rad = angle_deg.to_radians();
-        let cos_a = rad.cos();
-        let sin_a = rad.sin();
-        // Line direction (cos_a, sin_a), perpendicular (-sin_a, cos_a)
-        let mut offset = -diag * 0.5;
-        let mut reverse = false;
-
-        while offset <= diag * 0.5 {
-            let mut segs: Vec<Polyline> = Vec::new();
-            let mut s = -diag * 0.5;
-            let mut in_run = false;
-            let mut run_start = Point2::new(0.0, 0.0);
-            let mut run_end = Point2::new(0.0, 0.0);
-
-            while s <= diag * 0.5 {
-                let px = cx + s * cos_a - offset * sin_a;
-                let py = cy + s * sin_a + offset * cos_a;
-                let ix = px.round() as isize;
-                let iy = py.round() as isize;
-
-                let is_dark = if ix >= 0 && iy >= 0 && (ix as usize) < w && (iy as usize) < h {
-                    luma[(iy as usize) * w + (ix as usize)] < layer_thresh
-                } else {
-                    false
-                };
-
-                if is_dark {
-                    let pt = Point2::new(px, py);
-                    if !in_run {
-                        run_start = pt;
-                        in_run = true;
-                    }
-                    run_end = pt;
-                } else if in_run {
-                    if run_start.dist(run_end) >= 1.5 {
-                        segs.push(vec![run_start, run_end]);
-                    }
-                    in_run = false;
-                }
-                s += 1.0;
-            }
-
-            if in_run && run_start.dist(run_end) >= 1.5 {
-                segs.push(vec![run_start, run_end]);
-            }
-
-            if reverse {
-                segs.reverse();
-                for seg in &mut segs {
-                    seg.reverse();
-                }
-            }
-            result.extend(segs);
-            offset += step;
-            reverse = !reverse;
-        }
-    }
-
-    result
-}
-
 /// Chaikin's corner-cutting curve smoothing algorithm.
 pub fn chaikin_smooth(points: &[Point2]) -> Polyline {
     if points.len() < 3 {
@@ -1985,6 +1882,40 @@ mod tests {
             "High quality spiral ({}) should have finer detail than Low quality ({})",
             high_doc.point_count(),
             low_doc.point_count()
+        );
+    }
+
+    #[test]
+    fn pure_bw_converts_bright_colors_to_black_first_and_outlines_cleanly() {
+        // Bright yellow (255,255,0 -> normal luma ~226) and cyan (0,255,255 -> luma ~179) on white
+        let mut rgba = ImageBuffer::from_pixel(100, 100, Rgba([255, 255, 255, 255]));
+        for y in 20..50 {
+            for x in 15..45 {
+                rgba.put_pixel(x, y, Rgba([255, 255, 0, 255]));
+            }
+        }
+        for y in 55..85 {
+            for x in 55..85 {
+                rgba.put_pixel(x, y, Rgba([0, 255, 255, 255]));
+            }
+        }
+        let loaded = LoadedRasterImage::from_dynamic_image(
+            DynamicImage::ImageRgba8(rgba),
+            "colors.png".into(),
+            200,
+        );
+        let settings = VectorizeSettings {
+            color_mode: PlotColorMode::PureBW,
+            mode: VectorizeMode::OutlineContours,
+            threshold: 165,
+            ..Default::default()
+        };
+        let doc = vectorize_image(&loaded, &settings);
+        assert_eq!(
+            doc.polylines.len(),
+            2,
+            "Expected exactly 2 clean outlines (no crosshatch fill) for yellow & cyan squares, got {}",
+            doc.polylines.len()
         );
     }
 }

@@ -1317,14 +1317,15 @@ pub fn generate_gcode_from_music_file(
         }
         total_dur += dur;
 
-        // Check if next slice re-attacks a note so we can insert a crisp articulation gap
+        // Check if current slice has a note and next slice re-attacks a note so we can insert a crisp articulation gap
+        let has_note = sl.midi_x.is_some() || sl.midi_y.is_some();
         let next_reattacks = slices
             .get(idx + 1)
             .map(|nxt| {
                 (nxt.reattack_x && nxt.midi_x.is_some()) || (nxt.reattack_y && nxt.midi_y.is_some())
             })
             .unwrap_or(false);
-        let pause_after = if next_reattacks && gap_sec > 0.001 && dur > gap_sec * 2.2 {
+        let pause_after = if has_note && next_reattacks && gap_sec > 0.001 && dur > gap_sec * 2.2 {
             dur -= gap_sec;
             gap_sec
         } else {
