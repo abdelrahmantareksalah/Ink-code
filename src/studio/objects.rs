@@ -10,7 +10,7 @@ use crate::studio::text_tool::{build_vector_text_doc, TextBoxSession};
 use crate::studio::types::{PaintShape, ShapeStyle};
 use crate::svg_io::load_svg_file;
 use crate::types::{Point2, Polyline, VectorDocument, VectorQuality};
-use crate::vectorizer::{LoadedRasterImage, VectorizeSettings};
+use crate::vectorizer::{vectorize_image, LoadedRasterImage, VectorizeSettings};
 
 pub enum StudioObjectKind {
     RasterImage {
@@ -428,6 +428,10 @@ impl StudioObject {
                     target_dim,
                 );
             }
+            // Auto threshold mode: recompute the optimal (Otsu) cutoff for THIS image.
+            if vec_settings.threshold_auto {
+                vec_settings.threshold = loaded.compute_otsu_threshold(vec_settings);
+            }
             Some((obj_id, loaded, vec_settings))
         } else {
             None
@@ -442,6 +446,23 @@ impl StudioObject {
         } else {
             false
         }
+    }
+
+    /// Replace the tile-streamed (16×16, seam-prone) vectors with ONE seamless
+    /// full-image vectorization pass once the progressive preview has settled.
+    /// This removes the horizontal/vertical cuts at tile boundaries so contours
+    /// stay continuous. Returns true when a raster object was finalized.
+    pub fn finalize_seamless_vectors(&mut self) -> bool {
+        let Some((loaded, settings)) = (match &self.kind {
+            StudioObjectKind::RasterImage { loaded, vec_settings, .. } => {
+                Some((loaded, vec_settings))
+            }
+            _ => None,
+        }) else {
+            return false;
+        };
+        self.vector_doc = vectorize_image(loaded, settings);
+        true
     }
 
     pub fn revectorize_svg_only(&mut self) {

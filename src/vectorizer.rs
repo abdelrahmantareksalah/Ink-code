@@ -101,15 +101,13 @@ impl RenderQuality {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShadeStyle {
-    TonalCrossHatch,
     VariableLineShading,
     StippleDither,
     ContourBands,
 }
 
 impl ShadeStyle {
-    pub const ALL: [ShadeStyle; 4] = [
-        ShadeStyle::TonalCrossHatch,
+    pub const ALL: [ShadeStyle; 3] = [
         ShadeStyle::VariableLineShading,
         ShadeStyle::StippleDither,
         ShadeStyle::ContourBands,
@@ -117,7 +115,6 @@ impl ShadeStyle {
 
     pub fn label(self) -> &'static str {
         match self {
-            ShadeStyle::TonalCrossHatch => "Tonal Cross-Hatch (Pen Shading)",
             ShadeStyle::VariableLineShading => "Variable-Density Lines (Engraving)",
             ShadeStyle::StippleDither => "Stipple Halftone (Dot Shading)",
             ShadeStyle::ContourBands => "Topographic Shade Bands",
@@ -132,16 +129,18 @@ pub enum VectorizeMode {
     EdgeTrace,
     CenterlineSkeleton,
     HorizontalHatch,
+    CrossHatch,
     Spiral,
 }
 
 #[allow(dead_code)]
 impl VectorizeMode {
-    pub const ALL: [VectorizeMode; 5] = [
+    pub const ALL: [VectorizeMode; 6] = [
         VectorizeMode::OutlineContours,
         VectorizeMode::EdgeTrace,
         VectorizeMode::CenterlineSkeleton,
         VectorizeMode::HorizontalHatch,
+        VectorizeMode::CrossHatch,
         VectorizeMode::Spiral,
     ];
 
@@ -151,6 +150,7 @@ impl VectorizeMode {
             VectorizeMode::EdgeTrace => "Edge Trace (Line Art)",
             VectorizeMode::CenterlineSkeleton => "Centerline (Single-Stroke)",
             VectorizeMode::HorizontalHatch => "Line-to-Line (Scanline Hatch)",
+            VectorizeMode::CrossHatch => "Cross Hatch (Two-Direction)",
             VectorizeMode::Spiral => "Spiral Drawing (Modulated)",
         }
     }
@@ -161,6 +161,7 @@ impl VectorizeMode {
             VectorizeMode::EdgeTrace => "Extracts Sobel edges with hysteresis for crisp sketches and technical drawings.",
             VectorizeMode::CenterlineSkeleton => "Thins strokes to 1px centerlines for single-pass pen drawing.",
             VectorizeMode::HorizontalHatch => "LaserGRBL-style parallel line-to-line hatching for filled shapes and silhouettes.",
+            VectorizeMode::CrossHatch => "Fills silhouettes with two crossing sets of parallel lines (angle + 90°).",
             VectorizeMode::Spiral => "Radiating Archimedean spiral with darkness-modulated pen waves.",
         }
     }
@@ -204,6 +205,8 @@ pub struct VectorizeSettings {
     pub shade_levels: u8,
     /// Threshold 0..=255 (pixels darker than threshold are ink)
     pub threshold: u8,
+    /// When true, ignore `threshold` and auto-compute the optimal value (Otsu) per image.
+    pub threshold_auto: bool,
     /// Brightness shift -100..=100
     pub brightness: i32,
     /// Contrast multiplier 0.2..=3.0
@@ -293,9 +296,10 @@ impl Default for VectorizeSettings {
             color_mode: PlotColorMode::PureBW,
             quality: RenderQuality::Medium,
             mode: VectorizeMode::OutlineContours,
-            shade_style: ShadeStyle::TonalCrossHatch,
+            shade_style: ShadeStyle::VariableLineShading,
             shade_levels: 6,
             threshold: 165,
+            threshold_auto: false,
             brightness: 0,
             contrast: 1.0,
             gamma: 1.0,
@@ -520,7 +524,7 @@ pub fn vectorize_luma_tile(
                 }
                 let polys = match settings.mode {
                     VectorizeMode::OutlineContours => {
-                        trace_marching_squares(&luma, ww, wh, 128)
+                        trace_marching_squares(&luma, ww, wh, 128, tile_ctx.is_none())
                     }
                     VectorizeMode::EdgeTrace => {
                         trace_sobel_edges(&luma, ww, wh, 128)
@@ -536,9 +540,20 @@ pub fn vectorize_luma_tile(
                         eff_hatch_spacing,
                         settings.hatch_angle_deg as f64,
                     ),
+                    VectorizeMode::CrossHatch => generate_cross_hatch(
+                        &luma,
+                        ww,
+                        wh,
+                        128,
+                        eff_hatch_spacing,
+                        settings.hatch_angle_deg as f64,
+                    ),
                     VectorizeMode::Spiral => unreachable!(),
                 };
-                let is_hatch = matches!(settings.mode, VectorizeMode::HorizontalHatch);
+                let is_hatch = matches!(
+                    settings.mode,
+                    VectorizeMode::HorizontalHatch | VectorizeMode::CrossHatch
+                );
                 (polys, is_hatch, is_hatch)
             }
         }
@@ -546,11 +561,6 @@ pub fn vectorize_luma_tile(
             let levels = settings.shade_levels.clamp(3, 10);
             let spacing = eff_hatch_spacing.max(2.0);
             match settings.shade_style {
-                ShadeStyle::TonalCrossHatch => (
-                    generate_tonal_cross_hatch(&luma, ww, wh, levels, spacing),
-                    true,
-                    true,
-                ),
                 ShadeStyle::VariableLineShading => (
                     generate_variable_line_shading(&luma, ww, wh, levels, spacing),
                     true,
@@ -653,90 +663,7 @@ fn preprocess_luma(
     out
 }
 
-/// Shades of B&W #1: Progressive N-level directional cross-hatching for smooth pen-plotter tonal shading.
-fn generate_tonal_cross_hatch(
-    luma: &[u8],
-    w: usize,
-    h: usize,
-    levels: u8,
-    base_spacing: f64,
-) -> Vec<Polyline> {
-    let n = levels.clamp(3, 10) as usize;
-    let angles = [0.0_f64, 45.0, -45.0, 90.0, 22.5, -22.5, 67.5, -67.5, 11.25, -11.25];
-    let diag = (w as f64).hypot(h as f64);
-    let cx = w as f64 * 0.5;
-    let cy = h as f64 * 0.5;
-    let mut result = Vec::new();
-
-    for layer_idx in 0..n {
-        // Lightest band captures soft grays (~232), deepest band captures pure blacks (~28)
-        let frac = 1.0 - (layer_idx as f64 / n as f64);
-        let thresh = (24.0 + frac * 212.0).clamp(18.0, 240.0) as u8;
-        let angle_deg = angles[layer_idx % angles.len()];
-        // Lighter bands use slightly wider spacing; darker bands layer additional tighter strokes
-        let step = (base_spacing * (1.35 - 0.05 * (layer_idx as f64))).max(2.2);
-
-        let rad = angle_deg.to_radians();
-        let cos_a = rad.cos();
-        let sin_a = rad.sin();
-        let mut offset = -diag * 0.5;
-        let mut reverse = false;
-
-        while offset <= diag * 0.5 {
-            let mut segs: Vec<Polyline> = Vec::new();
-            let mut s = -diag * 0.5;
-            let mut in_run = false;
-            let mut run_start = Point2::new(0.0, 0.0);
-            let mut run_end = Point2::new(0.0, 0.0);
-
-            while s <= diag * 0.5 {
-                let px = cx + s * cos_a - offset * sin_a;
-                let py = cy + s * sin_a + offset * cos_a;
-                let ix = px.round() as isize;
-                let iy = py.round() as isize;
-
-                let is_dark = if ix >= 0 && iy >= 0 && (ix as usize) < w && (iy as usize) < h {
-                    luma[(iy as usize) * w + (ix as usize)] < thresh
-                } else {
-                    false
-                };
-
-                if is_dark {
-                    let pt = Point2::new(px, py);
-                    if !in_run {
-                        run_start = pt;
-                        in_run = true;
-                    }
-                    run_end = pt;
-                } else if in_run {
-                    if run_start.dist(run_end) >= 1.4 {
-                        segs.push(vec![run_start, run_end]);
-                    }
-                    in_run = false;
-                }
-                s += 1.0;
-            }
-
-            if in_run && run_start.dist(run_end) >= 1.4 {
-                segs.push(vec![run_start, run_end]);
-            }
-
-            if reverse {
-                segs.reverse();
-                for seg in &mut segs {
-                    seg.reverse();
-                }
-            }
-            result.extend(segs);
-            offset += step;
-            reverse = !reverse;
-        }
-    }
-
-    result
-}
-
-/// Shades of B&W #2: Variable-density engraving scanlines (dark regions activate finer intermediate lines).
+/// Shades of B&W #1: Variable-density engraving scanlines (dark regions activate finer intermediate lines).
 fn generate_variable_line_shading(
     luma: &[u8],
     w: usize,
@@ -794,7 +721,7 @@ fn generate_variable_line_shading(
     polylines
 }
 
-/// Shades of B&W #3: Ordered 4×4 Bayer stipple halftone (crisp pen micro-dashes proportional to darkness).
+/// Shades of B&W #2: Ordered 4×4 Bayer stipple halftone (crisp pen micro-dashes proportional to darkness).
 fn generate_stipple_dither(luma: &[u8], w: usize, h: usize, spacing: f64) -> Vec<Polyline> {
     const BAYER4: [[u8; 4]; 4] = [
         [0, 8, 2, 10],
@@ -835,14 +762,14 @@ fn generate_stipple_dither(luma: &[u8], w: usize, h: usize, spacing: f64) -> Vec
     polylines
 }
 
-/// Shades of B&W #4: Multi-threshold topographic contour bands across N grayscale shades.
+/// Shades of B&W #3: Multi-threshold topographic contour bands across N grayscale shades.
 fn generate_contour_bands(luma: &[u8], w: usize, h: usize, levels: u8) -> Vec<Polyline> {
     let n = levels.clamp(3, 10) as usize;
     let mut out = Vec::new();
     for i in 0..n {
         let frac = (i as f64 + 0.5) / (n as f64);
         let thresh = (22.0 + frac * 212.0).clamp(16.0, 240.0) as u8;
-        out.extend(trace_marching_squares(luma, w, h, thresh));
+        out.extend(trace_marching_squares(luma, w, h, thresh, true));
     }
     out
 }
@@ -923,11 +850,22 @@ pub fn otsu_threshold(luma: &[u8]) -> u8 {
 }
 
 /// Mode 1: Marching Squares contour extraction with sub-pixel edge interpolation & loop stitching.
-fn trace_marching_squares(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec<Polyline> {
+///
+/// `pad_white` controls the 1px border behaviour:
+/// - `true`  (full image): pad white so contours touching the border close cleanly.
+/// - `false` (tiled chunk): edge-replicate the border so a dark region cut at a tile
+///   boundary is NOT traced as a false contour line — this removes the visible "grid"
+///   that used to appear inside pictures split across 8×8 render squares.
+fn trace_marching_squares(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    threshold: u8,
+    pad_white: bool,
+) -> Vec<Polyline> {
     if w < 2 || h < 2 {
         return Vec::new();
     }
-    // Pad by 1 pixel of white (255) on all sides so contours touching the border close cleanly!
     let pw = w + 2;
     let ph = h + 2;
     let mut grid = vec![255.0f64; pw * ph];
@@ -935,6 +873,22 @@ fn trace_marching_squares(luma: &[u8], w: usize, h: usize, threshold: u8) -> Vec
         for x in 0..w {
             grid[(y + 1) * pw + (x + 1)] = luma[y * w + x] as f64;
         }
+    }
+    if !pad_white {
+        // Edge-replicate the 1px border so tile boundaries carry no artificial white→dark edge.
+        for y in 0..h {
+            let row = (y + 1) * pw;
+            grid[row] = luma[y * w] as f64;
+            grid[row + pw - 1] = luma[y * w + (w - 1)] as f64;
+        }
+        for x in 0..w {
+            grid[x + 1] = luma[x] as f64;
+            grid[(ph - 1) * pw + (x + 1)] = luma[(h - 1) * w + x] as f64;
+        }
+        grid[0] = luma[0] as f64;
+        grid[pw - 1] = luma[w - 1] as f64;
+        grid[(ph - 1) * pw] = luma[(h - 1) * w] as f64;
+        grid[(ph - 1) * pw + (pw - 1)] = luma[(h - 1) * w + (w - 1)] as f64;
     }
 
     let iso = threshold as f64;
@@ -1421,6 +1375,28 @@ fn generate_angled_hatch(
         reverse = !reverse;
     }
 
+    result
+}
+
+/// Two-direction cross-hatching: parallel lines at `angle_deg` and `angle_deg + 90°`.
+/// Reuses the single-direction hatch so density (spacing) and angle match the sliders exactly.
+fn generate_cross_hatch(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    threshold: u8,
+    spacing_px: f64,
+    angle_deg: f64,
+) -> Vec<Polyline> {
+    let mut result = generate_angled_hatch(luma, w, h, threshold, spacing_px, angle_deg);
+    result.extend(generate_angled_hatch(
+        luma,
+        w,
+        h,
+        threshold,
+        spacing_px,
+        angle_deg + 90.0,
+    ));
     result
 }
 

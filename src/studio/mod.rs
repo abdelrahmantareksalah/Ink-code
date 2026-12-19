@@ -313,6 +313,18 @@ impl StudioState {
             }
         }
 
+        // Once the progressive tile stream settles, swap in ONE seamless full-image
+        // vectorization pass so contours are not cut at 16×16 tile boundaries.
+        if obj_finished_all {
+            let mut any_finalized = false;
+            for obj in &mut self.objects {
+                any_finalized |= obj.finalize_seamless_vectors();
+            }
+            if any_finalized {
+                self.live_plotter_tex.mark_dirty();
+            }
+        }
+
         let any_busy = self.chunk_renderer.is_busy() || self.raster_streamer.is_busy();
         let any_updated = art_st.updated_any || !touched_ids.is_empty();
         if any_updated {

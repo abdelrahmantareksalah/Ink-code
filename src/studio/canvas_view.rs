@@ -1766,15 +1766,29 @@ pub fn draw_studio_vector_settings(
                 } else {
                     "Threshold"
                 };
-                changed |= ui
-                    .add(egui::Slider::new(&mut vec_settings.threshold, 1..=254).text(t_lbl))
-                    .changed();
+                ui.horizontal(|ui| {
+                    changed |= ui
+                        .checkbox(&mut vec_settings.threshold_auto, "Auto")
+                        .on_hover_text(
+                            "Compute the optimal threshold (Otsu) automatically for this image",
+                        )
+                        .changed();
+                    changed |= ui
+                        .add_enabled(
+                            !vec_settings.threshold_auto,
+                            egui::Slider::new(&mut vec_settings.threshold, 1..=254).text(t_lbl),
+                        )
+                        .changed();
+                });
 
-                if vec_settings.mode == VectorizeMode::HorizontalHatch {
+                if matches!(
+                    vec_settings.mode,
+                    VectorizeMode::HorizontalHatch | VectorizeMode::CrossHatch
+                ) {
                     changed |= ui
                         .add(
                             egui::Slider::new(&mut vec_settings.hatch_spacing_px, 2.0..=22.0)
-                                .text("Line Spacing"),
+                                .text("Density (Spacing)"),
                         )
                         .changed();
                     changed |= ui
