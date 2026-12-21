@@ -354,13 +354,20 @@ impl LoadedRasterImage {
     ) -> Self {
         let (orig_w, orig_h) = img.dimensions();
         let max_dim = max_working_dim.max(64);
-        let work_img = if orig_w > max_dim || orig_h > max_dim {
-            img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle)
+        let work_img: std::borrow::Cow<'_, DynamicImage> = if orig_w > max_dim || orig_h > max_dim {
+            std::borrow::Cow::Owned(img.resize(max_dim, max_dim, image::imageops::FilterType::Triangle))
         } else {
-            img.clone()
+            std::borrow::Cow::Borrowed(&img)
         };
 
-        let rgba_work = work_img.to_rgba8();
+        let rgba_owned;
+        let rgba_work = match work_img.as_rgba8() {
+            Some(buf) => buf,
+            None => {
+                rgba_owned = work_img.to_rgba8();
+                &rgba_owned
+            }
+        };
         let (work_w, work_h) = rgba_work.dimensions();
 
         // Alpha-composite onto white paper background before computing luminance & Pure B&W color-to-black mask
@@ -638,22 +645,30 @@ fn preprocess_luma(
     h: usize,
     settings: &VectorizeSettings,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(base.len());
     let brightness = settings.brightness as f32;
     let contrast = settings.contrast;
     let gamma = settings.gamma.clamp(0.35, 3.0);
     let apply_gamma = (gamma - 1.0).abs() > 0.01;
+    let is_identity =
+        settings.brightness == 0 && (contrast - 1.0).abs() < 1e-4 && !apply_gamma && !settings.invert;
 
-    for &px in base {
-        let mut v = ((px as f32 - 128.0) * contrast + 128.0 + brightness).clamp(0.0, 255.0);
-        if apply_gamma {
-            v = ((v / 255.0).powf(gamma) * 255.0).clamp(0.0, 255.0);
+    let mut out = if is_identity {
+        base.to_vec()
+    } else {
+        // Build a 256-entry LUT so powf/clamp run 256 times instead of once per pixel.
+        let mut lut = [0u8; 256];
+        for (i, entry) in lut.iter_mut().enumerate() {
+            let mut v = ((i as f32 - 128.0) * contrast + 128.0 + brightness).clamp(0.0, 255.0);
+            if apply_gamma {
+                v = ((v / 255.0).powf(gamma) * 255.0).clamp(0.0, 255.0);
+            }
+            if settings.invert {
+                v = 255.0 - v;
+            }
+            *entry = v as u8;
         }
-        if settings.invert {
-            v = 255.0 - v;
-        }
-        out.push(v as u8);
-    }
+        base.iter().map(|&px| lut[px as usize]).collect()
+    };
 
     if settings.blur_radius > 0 && w >= 3 && h >= 3 {
         let r = settings.blur_radius.min(4) as usize;
@@ -1638,44 +1653,62 @@ pub fn chaikin_smooth(points: &[Point2]) -> Polyline {
     out
 }
 
-/// Ramer-Douglas-Peucker polyline simplification.
+/// Ramer-Douglas-Peucker polyline simplification (iterative, single allocation).
 pub fn rdp_simplify(points: &[Point2], epsilon: f64) -> Polyline {
     if points.len() < 3 || epsilon <= 0.0 {
         return points.to_vec();
     }
 
-    let first = points[0];
-    let last = *points.last().unwrap();
-    let mut dmax = 0.0;
-    let mut idx = 0usize;
+    let n = points.len();
+    let mut keep = vec![false; n];
+    keep[0] = true;
+    keep[n - 1] = true;
 
-    for (i, &pt) in points.iter().enumerate().take(points.len() - 1).skip(1) {
-        let d = perpendicular_distance(pt, first, last);
-        if d > dmax {
-            dmax = d;
-            idx = i;
+    let mut stack = vec![(0usize, n - 1)];
+    while let Some((start_idx, end_idx)) = stack.pop() {
+        if end_idx <= start_idx + 1 {
+            continue;
+        }
+        let start = points[start_idx];
+        let end = points[end_idx];
+        let dx = end.x - start.x;
+        let dy = end.y - start.y;
+        let len = dx.hypot(dy);
+
+        let mut dmax = 0.0;
+        let mut idx = start_idx;
+        if len < 1e-9 {
+            for (i, &pt) in points.iter().enumerate().take(end_idx).skip(start_idx + 1) {
+                let d = pt.dist(start);
+                if d > dmax {
+                    dmax = d;
+                    idx = i;
+                }
+            }
+        } else {
+            let inv_len = 1.0 / len;
+            let c = end.x * start.y - end.y * start.x;
+            for (i, &pt) in points.iter().enumerate().take(end_idx).skip(start_idx + 1) {
+                let d = (dy * pt.x - dx * pt.y + c).abs() * inv_len;
+                if d > dmax {
+                    dmax = d;
+                    idx = i;
+                }
+            }
+        }
+
+        if dmax > epsilon {
+            keep[idx] = true;
+            stack.push((start_idx, idx));
+            stack.push((idx, end_idx));
         }
     }
 
-    if dmax > epsilon {
-        let mut left = rdp_simplify(&points[..=idx], epsilon);
-        let right = rdp_simplify(&points[idx..], epsilon);
-        left.pop();
-        left.extend(right);
-        left
-    } else {
-        vec![first, last]
-    }
-}
-
-fn perpendicular_distance(pt: Point2, start: Point2, end: Point2) -> f64 {
-    let dx = end.x - start.x;
-    let dy = end.y - start.y;
-    let len = dx.hypot(dy);
-    if len < 1e-9 {
-        return pt.dist(start);
-    }
-    ((dy * pt.x - dx * pt.y + end.x * start.y - end.y * start.x).abs()) / len
+    points
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &pt)| if keep[i] { Some(pt) } else { None })
+        .collect()
 }
 
 pub fn polyline_length(poly: &[Point2]) -> f64 {

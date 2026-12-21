@@ -506,11 +506,38 @@ impl RasterTileStreamer64 {
         order.sort_by_key(|t| t.2);
 
         let stride = w as usize;
+        let src_luma = if settings.color_mode == PlotColorMode::PureBW {
+            &loaded.bw_luma
+        } else {
+            &loaded.base_luma
+        };
+        let check_white = !settings.spiral_continuous && !settings.invert;
+
         for (cx, cy, _) in order {
             let (origin_x, x_end) = tile_span(cx, cols, w);
             let (origin_y, y_end) = tile_span(cy, rows, h);
             let clip_w = x_end - origin_x;
             let clip_h = y_end - origin_y;
+
+            if check_white {
+                let mut all_white = true;
+                for py in origin_y..y_end {
+                    let row = (py as usize) * stride;
+                    if src_luma[row + origin_x as usize..row + x_end as usize]
+                        .iter()
+                        .any(|&v| v < 250)
+                    {
+                        all_white = false;
+                        break;
+                    }
+                }
+                if all_white {
+                    if let Some(map) = self.tiles.get_mut(&obj_id) {
+                        map.insert((cx, cy), Vec::new());
+                    }
+                    continue;
+                }
+            }
 
             let pad_l = origin_x.min(TILE_PAD);
             let pad_t = origin_y.min(TILE_PAD);
@@ -522,16 +549,9 @@ impl RasterTileStreamer64 {
             let buf_h = (y1 - y0) as usize;
 
             let mut luma = Vec::with_capacity(buf_w * buf_h);
-            let src_luma = if settings.color_mode == PlotColorMode::PureBW {
-                &loaded.bw_luma
-            } else {
-                &loaded.base_luma
-            };
             for py in y0..y1 {
                 let row = (py as usize) * stride;
-                for px in x0..x1 {
-                    luma.push(src_luma[row + px as usize]);
-                }
+                luma.extend_from_slice(&src_luma[row + x0 as usize..row + x1 as usize]);
             }
 
             pend_set.insert((cx, cy));
@@ -557,9 +577,8 @@ impl RasterTileStreamer64 {
     }
 
     /// Poll up to 10 completed squares per UI frame for smooth 60 FPS bit-by-bit 256-square updates.
-    /// Returns `(updated_object_ids, finished_all_now)`.
-    pub fn poll_results(&mut self) -> (HashSet<u64>, bool) {
-        let was_busy = self.is_busy();
+    /// Returns `(updated_object_ids, finished_object_ids)`.
+    pub fn poll_results(&mut self) -> (HashSet<u64>, Vec<u64>) {
         let mut touched = HashSet::new();
 
         for _ in 0..10 {
@@ -581,8 +600,12 @@ impl RasterTileStreamer64 {
             }
         }
 
-        let now_busy = self.is_busy();
-        (touched, was_busy && !now_busy)
+        let finished_ids: Vec<u64> = touched
+            .iter()
+            .copied()
+            .filter(|id| self.pending.get(id).map_or(true, |s| s.is_empty()))
+            .collect();
+        (touched, finished_ids)
     }
 
     /// Assemble currently finished squares for `obj_id` into a live `VectorDocument`.

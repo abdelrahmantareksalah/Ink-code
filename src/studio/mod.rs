@@ -294,11 +294,11 @@ impl StudioState {
 
     pub fn poll_chunks(&mut self, ctx: &Context) -> (bool, bool) {
         let art_st = self.chunk_renderer.poll_results();
-        let (touched_ids, obj_finished_all) = self.raster_streamer.poll_results();
+        let (touched_ids, finished_obj_ids) = self.raster_streamer.poll_results();
 
         if !touched_ids.is_empty() {
             for obj in &mut self.objects {
-                if touched_ids.contains(&obj.id) {
+                if touched_ids.contains(&obj.id) && !finished_obj_ids.contains(&obj.id) {
                     if let crate::studio::objects::StudioObjectKind::RasterImage { loaded, .. } =
                         &obj.kind
                     {
@@ -313,12 +313,15 @@ impl StudioState {
             }
         }
 
-        // Once the progressive tile stream settles, swap in ONE seamless full-image
+        // Once an object's progressive tile stream settles, swap in ONE seamless full-image
         // vectorization pass so contours are not cut at 16×16 tile boundaries.
+        let obj_finished_all = !finished_obj_ids.is_empty();
         if obj_finished_all {
             let mut any_finalized = false;
             for obj in &mut self.objects {
-                any_finalized |= obj.finalize_seamless_vectors();
+                if finished_obj_ids.contains(&obj.id) {
+                    any_finalized |= obj.finalize_seamless_vectors();
+                }
             }
             if any_finalized {
                 self.live_plotter_tex.mark_dirty();
