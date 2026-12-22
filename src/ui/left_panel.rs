@@ -622,33 +622,187 @@ pub fn draw_machine_setup_panel(
 
     ui.add_space(6.0);
 
-    // 4. Homing & Limit Switches
+    // 4. Homing & Limit Switches (Streamlined Wiring & Setup)
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum BoardPinout {
+        CncShieldV3,
+        ArduinoUno,
+        MksEsp32,
+    }
+    let board_id = ui.make_persistent_id("limit_board_pinout");
+    let wiring_id = ui.make_persistent_id("limit_wiring_nc");
+    let corner_id = ui.make_persistent_id("limit_home_corner");
+    let pulloff_id = ui.make_persistent_id("limit_pulloff_mm");
+
+    let mut board = ui.data_mut(|d| d.get_temp::<BoardPinout>(board_id)).unwrap_or(BoardPinout::CncShieldV3);
+    let mut wiring_nc = ui.data_mut(|d| d.get_temp::<bool>(wiring_id)).unwrap_or(false);
+    let mut home_mask = ui.data_mut(|d| d.get_temp::<u8>(corner_id)).unwrap_or(3);
+    let mut pulloff_mm = ui.data_mut(|d| d.get_temp::<u8>(pulloff_id)).unwrap_or(3);
+
     egui::Frame::group(ui.style())
         .fill(Color32::from_rgb(20, 27, 35))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.label(RichText::new("Homing & Limit Switches").strong());
+                ui.label(RichText::new("Limit Switches & Homing").strong());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (txt, col) = if state.limit_pins.is_empty() {
-                        ("Switches: Clear".to_string(), Color32::from_rgb(46, 204, 113))
+                    if !state.connected {
+                        ui.label(RichText::new("Offline").small().weak());
+                    } else if state.limit_pins.is_empty() {
+                        ui.label(
+                            RichText::new("All Clear")
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(46, 204, 113)),
+                        );
                     } else {
-                        (
-                            format!("TRIGGERED: {}", state.limit_pins),
-                            Color32::from_rgb(231, 76, 60),
-                        )
-                    };
-                    ui.label(RichText::new(txt).small().strong().color(col));
+                        ui.label(
+                            RichText::new(format!("HIT: {}", state.limit_pins))
+                                .small()
+                                .strong()
+                                .color(Color32::from_rgb(231, 76, 60)),
+                        );
+                    }
                 });
             });
+
+            // Step 1: Wiring & Pinout Quick Reference
+            egui::CollapsingHeader::new(RichText::new("1. Wiring & Pinout Guide").small().strong())
+                .id_salt("limit_wiring_guide")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.selectable_value(&mut board, BoardPinout::CncShieldV3, "CNC Shield V3");
+                        ui.selectable_value(&mut board, BoardPinout::ArduinoUno, "Arduino Uno");
+                        ui.selectable_value(&mut board, BoardPinout::MksEsp32, "MKS / ESP32");
+                    });
+                    let pinout_txt = match board {
+                        BoardPinout::CncShieldV3 => {
+                            "• X-Lim: D9 (X+/X-)   • Y-Lim: D10 (Y+/Y-)\n• Z-Lim: D11 (Z+/Z-)   • GND: Black pin row"
+                        }
+                        BoardPinout::ArduinoUno => {
+                            "• X-Lim: Pin D9   • Y-Lim: Pin D10\n• Z-Lim: Pin D11  • Probe: Pin A5   • GND: Any GND"
+                        }
+                        BoardPinout::MksEsp32 => {
+                            "• X_LIM: IO36   • Y_LIM: IO35   • Z_LIM: IO34\n• 2-pin plug: S (Signal) -> IO, G -> GND"
+                        }
+                    };
+                    ui.label(RichText::new(pinout_txt).small().monospace());
+                    ui.label(
+                        RichText::new(
+                            "Switch pins: COM (C) -> GND, NO -> Limit Pin (recommended, $5=0).\n\
+                             For 2 switches on one axis, wire NO switches in parallel.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+
+            // Step 2: Live Switch Test Badges
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("2. Live Test:").small());
+                for (axis, ch) in [("X", 'X'), ("Y", 'Y'), ("Z", 'Z'), ("Probe", 'P')] {
+                    let hit = state.limit_pins.contains(ch);
+                    let (bg, fg) = if !state.connected {
+                        (Color32::from_rgb(38, 46, 56), Color32::from_rgb(130, 140, 155))
+                    } else if hit {
+                        (Color32::from_rgb(192, 57, 43), Color32::WHITE)
+                    } else {
+                        (Color32::from_rgb(28, 72, 52), Color32::from_rgb(120, 235, 175))
+                    };
+                    egui::Frame::new()
+                        .fill(bg)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(7, 2))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(axis).small().strong().color(fg));
+                        });
+                }
+            });
+            if state.connected {
+                if state.limit_pins.is_empty() {
+                    ui.label(
+                        RichText::new("Press each switch by hand — its badge above should turn red.")
+                            .small()
+                            .weak(),
+                    );
+                } else {
+                    ui.label(
+                        RichText::new("If a badge is red while untouched, switch Wiring to NC ($5=1) or check GND.")
+                            .small()
+                            .color(Color32::from_rgb(243, 156, 18)),
+                    );
+                }
+            }
+
+            ui.add_space(2.0);
+
+            // Step 3: Configuration & 1-Click Install
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Wiring:").small());
+                if ui.selectable_label(!wiring_nc, "NO ($5=0)").clicked() {
+                    wiring_nc = false;
+                    if state.connected {
+                        grbl.send_line("$5=0");
+                    }
+                }
+                if ui.selectable_label(wiring_nc, "NC ($5=1)").clicked() {
+                    wiring_nc = true;
+                    if state.connected {
+                        grbl.send_line("$5=1");
+                    }
+                }
+                ui.label(RichText::new("Home:").small());
+                for &(label, mask) in &[("BL", 3u8), ("BR", 2), ("TL", 1), ("TR", 0)] {
+                    if ui
+                        .selectable_label(home_mask == mask, label)
+                        .on_hover_text(format!("Homing corner {label} ($23={mask})"))
+                        .clicked()
+                    {
+                        home_mask = mask;
+                        if state.connected {
+                            grbl.send_line(format!("$23={mask}"));
+                        }
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Pull-off:").small());
+                ui.add(egui::Slider::new(&mut pulloff_mm, 1..=10).suffix(" mm"));
+            });
+
             ui.horizontal_wrapped(|ui| {
                 if ui
                     .add_enabled(
                         state.connected,
-                        egui::Button::new("Enable Limits & Homing ($21=1, $22=1)"),
+                        egui::Button::new(RichText::new("Apply & Enable All").strong())
+                            .fill(Color32::from_rgb(30, 110, 170)),
                     )
+                    .on_hover_text("Writes $5 (NO/NC), $10=1 (pin report), $21=1 (hard limits), $22=1 (homing), $23 (corner), $27 (pull-off)")
                     .clicked()
                 {
-                    grbl.send_batch(vec!["$21=1".into(), "$22=1".into()]);
+                    let inv = if wiring_nc { 1 } else { 0 };
+                    grbl.send_batch(vec![
+                        format!("$5={inv}"),
+                        "$10=1".into(),
+                        "$21=1".into(),
+                        "$22=1".into(),
+                        format!("$23={home_mask}"),
+                        format!("$27={pulloff_mm}"),
+                    ]);
+                }
+                if ui
+                    .add_enabled(state.connected, egui::Button::new("Home ($H)"))
+                    .clicked()
+                {
+                    grbl.send_line("$H");
+                }
+                if ui
+                    .add_enabled(state.connected, egui::Button::new("Unlock ($X)"))
+                    .on_hover_text("Clear ALARM after testing or hitting a limit switch")
+                    .clicked()
+                {
+                    grbl.send_line("$X");
                 }
                 if ui
                     .add_enabled(state.connected, egui::Button::new("Disable ($21=0)"))
@@ -657,37 +811,14 @@ pub fn draw_machine_setup_panel(
                     grbl.send_line("$21=0");
                 }
             });
-            ui.horizontal(|ui| {
-                ui.label("Wiring:");
-                if ui
-                    .add_enabled(state.connected, egui::Button::new("NO ($5=0)"))
-                    .clicked()
-                {
-                    grbl.send_line("$5=0");
-                }
-                if ui
-                    .add_enabled(state.connected, egui::Button::new("NC ($5=1)"))
-                    .clicked()
-                {
-                    grbl.send_line("$5=1");
-                }
-                ui.label("Corner:");
-                for &(label, mask) in &[("BL", 3), ("BR", 2), ("TL", 1), ("TR", 0)] {
-                    if ui
-                        .add_enabled(state.connected, egui::Button::new(label))
-                        .clicked()
-                    {
-                        grbl.send_line(format!("$23={mask}"));
-                    }
-                }
-            });
-            if ui
-                .add_enabled(state.connected, egui::Button::new("Pull-Off 3mm ($27=3)"))
-                .clicked()
-            {
-                grbl.send_line("$27=3");
-            }
         });
+
+    ui.data_mut(|d| {
+        d.insert_temp(board_id, board);
+        d.insert_temp(wiring_id, wiring_nc);
+        d.insert_temp(corner_id, home_mask);
+        d.insert_temp(pulloff_id, pulloff_mm);
+    });
 
     ui.add_space(6.0);
 
