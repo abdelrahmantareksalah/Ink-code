@@ -1,7 +1,7 @@
 use egui::{Color32, RichText, ScrollArea, TextEdit, Ui, Vec2};
 
 use crate::grbl::{GrblController, GrblSharedState, LogDirection, MachineStatus};
-use crate::ui::icons::{icon_button, icon_button_sized, tip_icon, Icon};
+use crate::ui::icons::{icon_button, icon_button_sized, Icon};
 use crate::ui::theme::ThemePalette;
 
 #[derive(Default)]
@@ -10,8 +10,6 @@ pub struct ControlPanelActions {
     pub send_pen_down: bool,
     pub send_pen_tap: bool,
     pub send_frame: bool,
-    pub restore_last_pos: bool,
-    pub dismiss_last_pos: bool,
 }
 
 #[derive(Default)]
@@ -31,7 +29,6 @@ pub fn draw_grbl_control_panel(
     console_history: &mut Vec<String>,
     history_idx: &mut Option<usize>,
     history_draft: &mut String,
-    last_session_pos: Option<[f64; 3]>,
     jog_step_mm: &mut f64,
     jog_feed: &mut u32,
 ) -> ControlPanelActions {
@@ -108,42 +105,6 @@ pub fn draw_grbl_control_panel(
                 );
             });
         });
-
-    // Resume Last Session Position Banner
-    if let Some(pos) = last_session_pos {
-        ui.add_space(4.0);
-        egui::Frame::group(ui.style())
-            .fill(pal.banner_bg)
-            .stroke(egui::Stroke::new(1.5_f32, pal.accent))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!(
-                            "Last Pos: X{:.1} Y{:.1} Z{:.1}",
-                            pos[0], pos[1], pos[2]
-                        ))
-                        .small()
-                        .strong()
-                        .color(pal.banner_fg),
-                    );
-                    tip_icon(
-                        ui,
-                        "Restores your work coordinates (G92) to where the plotter was when you last closed Ink Code.",
-                    );
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(state.connected, egui::Button::new("Restore Position (G92)"))
-                        .clicked()
-                    {
-                        actions.restore_last_pos = true;
-                    }
-                    if ui.small_button("Dismiss").clicked() {
-                        actions.dismiss_last_pos = true;
-                    }
-                });
-            });
-    }
 
     ui.add_space(6.0);
 

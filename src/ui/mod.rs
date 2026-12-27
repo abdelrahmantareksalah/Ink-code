@@ -73,7 +73,6 @@ pub struct PlotterApp {
     jog_step_mm: f64,
     jog_feed: u32,
     last_known_mpos: [f64; 3],
-    last_session_pos: Option<[f64; 3]>,
 
     // Unified MS Paint Studio
     studio: StudioState,
@@ -145,11 +144,6 @@ impl PlotterApp {
         } else {
             ports.first().cloned().unwrap_or_default()
         };
-        let last_session_pos = if saved.has_last_pos {
-            Some(saved.last_mpos)
-        } else {
-            None
-        };
         let studio = StudioState::new(&saved.bed);
         let theme = if saved.theme_dark {
             AppTheme::Dark
@@ -192,7 +186,6 @@ impl PlotterApp {
             jog_step_mm: saved.jog_step_mm,
             jog_feed: saved.jog_feed,
             last_known_mpos: saved.last_mpos,
-            last_session_pos,
             studio,
             vec_settings: VectorizeSettings::default(),
             vector_doc: VectorDocument::default(),
@@ -1388,7 +1381,6 @@ impl eframe::App for PlotterApp {
                             &mut self.console_history,
                             &mut self.history_idx,
                             &mut self.history_draft,
-                            self.last_session_pos,
                             &mut self.jog_step_mm,
                             &mut self.jog_feed,
                         );
@@ -1403,19 +1395,6 @@ impl eframe::App for PlotterApp {
                         }
                         if actions.send_frame {
                             self.send_frame();
-                        }
-                        if actions.restore_last_pos {
-                            if let Some(pos) = self.last_session_pos {
-                                self.grbl.send_line(format!(
-                                    "G92 X{:.3} Y{:.3} Z{:.3}",
-                                    pos[0], pos[1], pos[2]
-                                ));
-                                self.last_session_pos = None;
-                                self.set_toast("Restored last session position (G92).", false);
-                            }
-                        }
-                        if actions.dismiss_last_pos {
-                            self.last_session_pos = None;
                         }
                     });
             }

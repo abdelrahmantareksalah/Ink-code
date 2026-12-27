@@ -503,17 +503,3 @@ pub fn icon_tab<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, icon: Icon
     }
     response
 }
-
-/// Small `(i)` info tip icon that shows a tooltip explaining what a setting does on hover.
-pub fn tip_icon(ui: &mut Ui, explanation: &str) {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(15.0), Sense::hover());
-    if ui.is_rect_visible(rect) {
-        let color = if response.hovered() {
-            Color32::from_rgb(130, 195, 255)
-        } else {
-            Color32::from_rgb(135, 148, 165)
-        };
-        paint_icon(ui, rect, Icon::Info, color);
-    }
-    response.on_hover_text(explanation);
-}

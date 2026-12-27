@@ -21,6 +21,20 @@ impl AppTheme {
         visuals.override_text_color = Some(p.text);
         visuals.selection.bg_fill = p.primary;
         visuals.selection.stroke = Stroke::new(1.5_f32, p.accent);
+        visuals.slider_trailing_fill = true;
+
+        let (inactive_fill, inactive_stroke, hovered_fill) = match self {
+            AppTheme::Light => (
+                Color32::from_rgb(228, 230, 238),
+                Color32::from_rgb(152, 158, 178),
+                Color32::from_rgb(214, 218, 230),
+            ),
+            AppTheme::Dark => (
+                Color32::from_rgb(54, 58, 70),
+                Color32::from_rgb(112, 120, 142),
+                Color32::from_rgb(72, 78, 94),
+            ),
+        };
 
         visuals.widgets.noninteractive.bg_fill = p.card;
         visuals.widgets.noninteractive.weak_bg_fill = p.panel;
@@ -28,22 +42,22 @@ impl AppTheme {
         visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, p.text);
         visuals.widgets.noninteractive.corner_radius = egui::CornerRadius::same(8);
 
-        visuals.widgets.inactive.bg_fill = p.card;
+        visuals.widgets.inactive.bg_fill = inactive_fill;
         visuals.widgets.inactive.weak_bg_fill = p.panel;
-        visuals.widgets.inactive.bg_stroke = Stroke::new(1.0_f32, p.border);
-        visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, p.text);
+        visuals.widgets.inactive.bg_stroke = Stroke::new(1.2_f32, inactive_stroke);
+        visuals.widgets.inactive.fg_stroke = Stroke::new(1.2_f32, p.text);
         visuals.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
 
-        visuals.widgets.hovered.bg_fill = p.hover;
-        visuals.widgets.hovered.weak_bg_fill = p.hover;
+        visuals.widgets.hovered.bg_fill = hovered_fill;
+        visuals.widgets.hovered.weak_bg_fill = hovered_fill;
         visuals.widgets.hovered.bg_stroke = Stroke::new(1.5_f32, p.accent);
-        visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, p.text);
+        visuals.widgets.hovered.fg_stroke = Stroke::new(1.2_f32, p.text);
         visuals.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
 
-        visuals.widgets.active.bg_fill = p.banner_bg;
+        visuals.widgets.active.bg_fill = p.primary;
         visuals.widgets.active.weak_bg_fill = p.banner_bg;
-        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.primary);
-        visuals.widgets.active.fg_stroke = Stroke::new(1.2_f32, p.accent);
+        visuals.widgets.active.bg_stroke = Stroke::new(1.5_f32, p.accent);
+        visuals.widgets.active.fg_stroke = Stroke::new(1.5_f32, Color32::WHITE);
         visuals.widgets.active.corner_radius = egui::CornerRadius::same(6);
 
         ctx.set_visuals(visuals);
@@ -134,6 +148,7 @@ pub struct ThemePalette {
     pub backdrop: Color32,
     pub card: Color32,
     pub extreme: Color32,
+    #[allow(dead_code)]
     pub hover: Color32,
     pub border: Color32,
     pub text: Color32,
