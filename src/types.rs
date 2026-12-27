@@ -228,6 +228,7 @@ pub struct PenSettings {
     pub optimize_paths: bool,
     pub return_home_at_end: bool,
     pub disable_motors_at_end: bool,
+    pub play_finish_tune: bool,
     pub quality: VectorQuality,
 }
 
@@ -248,6 +249,7 @@ impl Default for PenSettings {
             optimize_paths: true,
             return_home_at_end: true,
             disable_motors_at_end: true,
+            play_finish_tune: true,
             quality: VectorQuality::Auto,
         }
     }
@@ -276,17 +278,21 @@ pub struct PlotStats {
     pub in_bounds: bool,
 }
 
+pub fn format_duration(seconds: f64) -> String {
+    let total = seconds.max(0.0).round() as u64;
+    let hours = total / 3600;
+    let mins = (total % 3600) / 60;
+    let secs = total % 60;
+    if hours > 0 {
+        format!("{hours}h {mins}m {secs}s")
+    } else {
+        format!("{mins}m {secs}s")
+    }
+}
+
 impl PlotStats {
     pub fn formatted_time(&self) -> String {
-        let total = self.estimated_seconds.round() as u64;
-        let hours = total / 3600;
-        let mins = (total % 3600) / 60;
-        let secs = total % 60;
-        if hours > 0 {
-            format!("{hours}h {mins}m {secs}s")
-        } else {
-            format!("{mins}m {secs}s")
-        }
+        format_duration(self.estimated_seconds)
     }
 
     pub fn dimensions_mm(&self) -> (f64, f64) {

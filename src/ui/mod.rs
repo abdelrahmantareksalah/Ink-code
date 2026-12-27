@@ -1,6 +1,9 @@
 pub mod canvas;
 pub mod icons;
 pub mod left_panel;
+pub mod music_view;
+pub mod settings_view;
+pub mod theme;
 
 use std::fs;
 use std::path::PathBuf;
@@ -14,7 +17,7 @@ use crate::gcode::{
     transform_vector_to_bed, FeedRateMode,
 };
 use crate::grbl::{GrblController, MachineStatus};
-use crate::music::{generate_music_gcode, MusicAxis, MusicSettings};
+use crate::music::{generate_finish_tune_gcode, generate_music_gcode, MusicAxis, MusicSettings};
 use crate::music_import::{
     export_music_file_to_notes_text, generate_gcode_from_music_file, is_music_file_extension,
     load_music_file, reanalyze_loaded_audio, LoadedMusicFile, MusicFileKind, MusicGcodeStats,
@@ -25,21 +28,24 @@ use crate::studio::{StudioFrameActions, StudioState};
 use crate::svg_io::{export_svg_file, vector_to_svg_string};
 use crate::twin_bridge::TwinBridge;
 use crate::types::{
-    BedSettings, PaperPreset, PenMechanism, PenSettings, PlotStats, ToolpathSegment,
-    TransformSettings, VectorDocument,
+    format_duration, BedSettings, PaperPreset, PenMechanism, PenSettings, PlotStats,
+    ToolpathSegment, TransformSettings, VectorDocument,
 };
 use crate::ui::canvas::{BedCanvasState, CanvasTool};
 use crate::ui::icons::{icon_button, icon_button_colored, icon_tab, paint_icon, Icon};
-use crate::ui::left_panel::{draw_grbl_control_panel, draw_machine_setup_panel};
+use crate::ui::left_panel::draw_grbl_control_panel;
+use crate::ui::music_view::draw_music_workspace;
+use crate::ui::settings_view::{draw_settings_page, SettingsSection};
+use crate::ui::theme::{AppTheme, ThemePalette};
 use crate::vectorizer::VectorizeSettings;
 
-/// Clean top-level workspaces in exact user-requested order:
-/// Control (default) | Studio | G-Code | Settings
+/// Top-level workspaces: Control | Studio | G-Code | Music (plus Settings opened from the top bar)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Workspace {
     Control,
     Studio,
     Gcode,
+    Music,
     Settings,
 }
 
@@ -52,6 +58,8 @@ enum CodeViewMode {
 pub struct PlotterApp {
     // Hardware / GRBL & Digital Twin Bridge
     grbl: GrblController,
+    was_connected: bool,
+    manual_disconnect: bool,
     twin_bridge: TwinBridge,
     last_twin_pub: Instant,
     available_ports: Vec<String>,
@@ -89,6 +97,11 @@ pub struct PlotterApp {
 
     // UI state
     workspace: Workspace,
+    settings_section: SettingsSection,
+    theme: AppTheme,
+    logo_tex: Option<egui::TextureHandle>,
+    last_settings_hash: u64,
+    last_settings_save: Instant,
     code_view_mode: CodeViewMode,
     music: MusicSettings,
     canvas: BedCanvasState,
@@ -115,8 +128,17 @@ pub struct PlotterApp {
 }
 
 impl PlotterApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let saved = load_state();
+        let logo_tex = image::load_from_memory(include_bytes!("../../assets/icon.png"))
+            .ok()
+            .map(|img| {
+                let rgba = img.into_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_img = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                cc.egui_ctx
+                    .load_texture("ink_code_logo", color_img, egui::TextureOptions::LINEAR)
+            });
         let ports = GrblController::list_ports();
         let selected_port = if !saved.last_port.is_empty() && ports.contains(&saved.last_port) {
             saved.last_port.clone()
@@ -129,9 +151,30 @@ impl PlotterApp {
             None
         };
         let studio = StudioState::new(&saved.bed);
+        let theme = if saved.theme_dark {
+            AppTheme::Dark
+        } else {
+            AppTheme::Light
+        };
+        theme.apply(&cc.egui_ctx);
+
+        let mut canvas = BedCanvasState::default();
+        canvas.show_travel_moves = saved.show_travel_moves;
+        canvas.show_grid = saved.show_grid;
+
+        let mut music = MusicSettings::default();
+        music.bpm = saved.music_bpm;
+        music.max_travel_mm = saved.music_max_travel_mm;
+        music.steps_per_mm = saved.music_steps_per_mm;
+        music.axis = saved.music_axis;
+        if !saved.music_notes_text.is_empty() {
+            music.notes_text = saved.music_notes_text.clone();
+        }
 
         Self {
             grbl: GrblController::new(),
+            was_connected: false,
+            manual_disconnect: false,
             twin_bridge: TwinBridge::new(),
             last_twin_pub: Instant::now(),
             available_ports: ports,
@@ -146,8 +189,8 @@ impl PlotterApp {
             console_history: saved.command_history,
             history_idx: None,
             history_draft: String::new(),
-            jog_step_mm: 10.0,
-            jog_feed: 2000,
+            jog_step_mm: saved.jog_step_mm,
+            jog_feed: saved.jog_feed,
             last_known_mpos: saved.last_mpos,
             last_session_pos,
             studio,
@@ -170,9 +213,14 @@ impl PlotterApp {
             },
             loaded_file_label: "Studio Canvas".to_string(),
             workspace: Workspace::Control,
+            settings_section: SettingsSection::Appearance,
+            theme,
+            logo_tex,
+            last_settings_hash: 0,
+            last_settings_save: Instant::now(),
             code_view_mode: CodeViewMode::Gcode,
-            music: MusicSettings::default(),
-            canvas: BedCanvasState::default(),
+            music,
+            canvas,
             status_toast: None,
             feed_tool_open: false,
             feed_tool_mode: FeedRateMode::Multiply,
@@ -196,6 +244,37 @@ impl PlotterApp {
         match self.pen.mechanism {
             PenMechanism::ZAxis => format!("G90 G0 Z{:.2}", self.pen.z_up_mm),
             _ => self.pen.pen_up_cmd.clone(),
+        }
+    }
+
+    fn build_stream_gcode(&self) -> String {
+        if !self.pen.play_finish_tune {
+            return self.gcode_text.clone();
+        }
+        let tune_block = generate_finish_tune_gcode(&self.music, &self.pen_up_gcode()).join("\n");
+        let lines: Vec<&str> = self.gcode_text.lines().collect();
+        if let Some(idx) = lines
+            .iter()
+            .position(|l| l.contains("; Return Home") || l.contains("; Disable steppers"))
+        {
+            let mut out = Vec::with_capacity(lines.len() + 20);
+            out.extend_from_slice(&lines[..idx]);
+            out.push(&tune_block);
+            out.extend_from_slice(&lines[idx..]);
+            out.join("\n")
+        } else {
+            let mut out = self.gcode_text.trim_end().to_string();
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&tune_block);
+            if self.pen.return_home_at_end {
+                out.push_str(&format!("\nG0 X0.00 Y0.00 F{}", self.pen.travel_rate));
+            }
+            if self.pen.disable_motors_at_end {
+                out.push_str("\nM84");
+            }
+            out
         }
     }
 
@@ -232,6 +311,55 @@ impl PlotterApp {
         }
     }
 
+    fn settings_fingerprint(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.selected_port.hash(&mut h);
+        self.baud_rate.hash(&mut h);
+        self.active_profile.hash(&mut h);
+        (self.theme == AppTheme::Dark).hash(&mut h);
+        self.jog_step_mm.to_bits().hash(&mut h);
+        self.jog_feed.hash(&mut h);
+        self.canvas.show_travel_moves.hash(&mut h);
+        self.canvas.show_grid.hash(&mut h);
+        self.bed.width_mm.to_bits().hash(&mut h);
+        self.bed.height_mm.to_bits().hash(&mut h);
+        self.bed.grid_size_mm.to_bits().hash(&mut h);
+        self.bed.snap_to_grid.hash(&mut h);
+        self.transform.anchor_x.to_bits().hash(&mut h);
+        self.transform.anchor_y.to_bits().hash(&mut h);
+        self.transform.rotation_deg.to_bits().hash(&mut h);
+        self.transform.mirror_h.hash(&mut h);
+        self.transform.mirror_v.hash(&mut h);
+        self.transform.custom_width_mm.to_bits().hash(&mut h);
+        self.transform.custom_height_mm.to_bits().hash(&mut h);
+        self.transform.keep_aspect_ratio.hash(&mut h);
+        self.transform.margin_mm.to_bits().hash(&mut h);
+        format!("{:?}", self.transform.paper_preset).hash(&mut h);
+        format!("{:?}", self.pen.mechanism).hash(&mut h);
+        self.pen.feed_rate.hash(&mut h);
+        self.pen.travel_rate.hash(&mut h);
+        self.pen.z_feed_rate.hash(&mut h);
+        self.pen.pen_up_cmd.hash(&mut h);
+        self.pen.pen_down_cmd.hash(&mut h);
+        self.pen.z_up_mm.to_bits().hash(&mut h);
+        self.pen.z_down_mm.to_bits().hash(&mut h);
+        self.pen.dwell_sec.to_bits().hash(&mut h);
+        self.pen.pen_tip_mm.to_bits().hash(&mut h);
+        self.pen.fill_shapes.hash(&mut h);
+        self.pen.optimize_paths.hash(&mut h);
+        self.pen.return_home_at_end.hash(&mut h);
+        self.pen.disable_motors_at_end.hash(&mut h);
+        format!("{:?}", self.pen.quality).hash(&mut h);
+        self.music.bpm.hash(&mut h);
+        self.music.max_travel_mm.to_bits().hash(&mut h);
+        self.music.steps_per_mm.to_bits().hash(&mut h);
+        format!("{:?}", self.music.axis).hash(&mut h);
+        self.music.notes_text.hash(&mut h);
+        self.profiles.len().hash(&mut h);
+        h.finish()
+    }
+
     fn persist_now(&self) {
         let state = PersistedState {
             last_port: self.selected_port.clone(),
@@ -239,6 +367,16 @@ impl PlotterApp {
             last_mpos: self.last_known_mpos,
             has_last_pos: true,
             active_profile: self.active_profile.clone(),
+            theme_dark: self.theme == AppTheme::Dark,
+            jog_step_mm: self.jog_step_mm,
+            jog_feed: self.jog_feed,
+            show_travel_moves: self.canvas.show_travel_moves,
+            show_grid: self.canvas.show_grid,
+            music_bpm: self.music.bpm,
+            music_max_travel_mm: self.music.max_travel_mm,
+            music_steps_per_mm: self.music.steps_per_mm,
+            music_axis: self.music.axis,
+            music_notes_text: self.music.notes_text.clone(),
             bed: self.bed.clone(),
             transform: self.transform.clone(),
             pen: self.pen.clone(),
@@ -617,6 +755,17 @@ impl eframe::App for PlotterApp {
 
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         let grbl_state = self.grbl.snapshot();
+        if self.was_connected && !grbl_state.connected {
+            if !self.manual_disconnect {
+                self.set_toast(
+                    "Connection lost — serial port disconnected. Reconnect to continue.",
+                    true,
+                );
+                self.available_ports = GrblController::list_ports();
+            }
+            self.manual_disconnect = false;
+        }
+        self.was_connected = grbl_state.connected;
         if grbl_state.connected {
             self.last_known_mpos = grbl_state.mpos;
         }
@@ -749,6 +898,20 @@ impl eframe::App for PlotterApp {
         // ============================================================
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             egui::menu::bar(ui, |ui| {
+                if let Some(tex) = &self.logo_tex {
+                    egui::Frame::new()
+                        .fill(Color32::WHITE)
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::same(2))
+                        .show(ui, |ui| {
+                            ui.add(egui::Image::new(egui::load::SizedTexture::new(
+                                tex.id(),
+                                egui::vec2(16.0, 16.0),
+                            )));
+                        });
+                }
+                ui.label(RichText::new("Ink Code").strong());
+                ui.separator();
                 ui.menu_button("File", |ui| {
                     if ui.button("Import Image / SVG / NC into Studio...").clicked() {
                         self.paste_file_into_studio(ctx);
@@ -815,12 +978,17 @@ impl eframe::App for PlotterApp {
                     ui.checkbox(&mut self.canvas.show_travel_moves, "Show Rapid Travel (G0)");
                     ui.checkbox(&mut self.canvas.show_grid, "Show Millimeter Grid");
                 });
+
+                let settings_selected = self.workspace == Workspace::Settings;
+                if ui.selectable_label(settings_selected, "Settings").clicked() {
+                    self.workspace = Workspace::Settings;
+                }
             });
 
             ui.separator();
 
-            ui.horizontal_wrapped(|ui| {
-                // Exact user-requested tab order: Control | Studio | G-Code | Settings
+            ui.horizontal(|ui| {
+                // Main workspace tabs: Control | Studio | G-Code | Music
                 icon_tab(
                     ui,
                     &mut self.workspace,
@@ -850,9 +1018,9 @@ impl eframe::App for PlotterApp {
                 icon_tab(
                     ui,
                     &mut self.workspace,
-                    Workspace::Settings,
-                    Icon::Gear,
-                    "Settings",
+                    Workspace::Music,
+                    Icon::Play,
+                    "Music",
                 );
 
                 ui.separator();
@@ -902,6 +1070,7 @@ impl eframe::App for PlotterApp {
                     )
                     .clicked()
                     {
+                        self.manual_disconnect = true;
                         self.grbl.disconnect();
                     }
                 } else if ui
@@ -941,7 +1110,8 @@ impl eframe::App for PlotterApp {
                     .on_hover_text("Stream G-Code to GRBL Plotter")
                     .clicked()
                 {
-                    self.grbl.start_stream(&self.gcode_text);
+                    let stream_code = self.build_stream_gcode();
+                    self.grbl.start_stream(&stream_code);
                 }
 
                 if grbl_state.paused {
@@ -1070,6 +1240,17 @@ impl eframe::App for PlotterApp {
                 if grbl_state.streaming && grbl_state.stream_total > 0 {
                     ui.separator();
                     let frac = grbl_state.stream_sent as f32 / grbl_state.stream_total as f32;
+                    let elapsed = grbl_state.stream_elapsed_sec;
+                    let rem_sec = if grbl_state.stream_sent >= 10 && elapsed >= 2.0 {
+                        let pace_rem = elapsed
+                            * ((grbl_state.stream_total - grbl_state.stream_sent) as f64
+                                / grbl_state.stream_sent as f64);
+                        let est_rem = (self.stats.estimated_seconds - elapsed).max(0.0);
+                        let w = (grbl_state.stream_sent as f64 / 40.0).min(1.0);
+                        pace_rem * w + est_rem * (1.0 - w)
+                    } else {
+                        (self.stats.estimated_seconds - elapsed).max(0.0)
+                    };
                     ui.add(
                         egui::ProgressBar::new(frac)
                             .desired_width(140.0)
@@ -1078,24 +1259,30 @@ impl eframe::App for PlotterApp {
                                 grbl_state.stream_sent, grbl_state.stream_total
                             )),
                     );
+                    ui.monospace(format!(
+                        "{} | ETA {}",
+                        format_duration(elapsed),
+                        format_duration(rem_sec)
+                    ));
                 }
 
                 // Live Digital Twin Bridge status badge
                 ui.separator();
                 let twin_clients = self.twin_bridge.client_count();
+                let pal = ThemePalette::from_ui(ui);
                 if twin_clients > 0 {
                     ui.label(
                         RichText::new(format!("● Twin Linked ({twin_clients})"))
                             .small()
                             .strong()
-                            .color(Color32::from_rgb(56, 217, 169)),
+                            .color(pal.status_ok),
                     )
                     .on_hover_text("Streaming perfect toolpath & live pen timing to CNC Digital Twin (127.0.0.1:47891)");
                 } else {
                     ui.label(
                         RichText::new("Twin: Ready")
                             .small()
-                            .color(Color32::from_rgb(120, 134, 150)),
+                            .color(pal.text_muted),
                     )
                     .on_hover_text("Open CNC CoreXY A3 Digital Twin to auto-connect on 127.0.0.1:47891");
                 }
@@ -1105,9 +1292,9 @@ impl eframe::App for PlotterApp {
                     if ui.available_width() > 60.0 {
                         ui.separator();
                         let col = if *is_err {
-                            Color32::from_rgb(245, 110, 100)
+                            pal.status_err
                         } else {
-                            Color32::from_rgb(150, 195, 235)
+                            pal.banner_fg
                         };
                         let resp = ui
                             .add(
@@ -1132,10 +1319,11 @@ impl eframe::App for PlotterApp {
         // ============================================================
         let mut studio_actions = StudioFrameActions::default();
 
+        let studio_pal = self.theme.palette();
         if self.workspace == Workspace::Studio {
             if !self.studio.preview_fullscreen {
                 egui::TopBottomPanel::top("studio_ribbon_panel")
-                    .frame(egui::Frame::new().fill(Color32::from_rgb(20, 26, 33)))
+                    .frame(egui::Frame::new().fill(studio_pal.panel))
                     .show(ctx, |ui| {
                         self.studio
                             .draw_top_ribbon(ctx, ui, &self.vec_settings, &mut studio_actions);
@@ -1167,8 +1355,8 @@ impl eframe::App for PlotterApp {
                     .max_width((screen_w * 0.68).max(420.0))
                     .frame(
                         egui::Frame::new()
-                            .fill(Color32::from_rgb(22, 28, 36))
-                            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(44, 56, 70)))
+                            .fill(studio_pal.panel)
+                            .stroke(egui::Stroke::new(1.0_f32, studio_pal.border))
                             .inner_margin(egui::Margin::same(8)),
                     )
                     .show(ctx, |ui| {
@@ -1189,10 +1377,8 @@ impl eframe::App for PlotterApp {
         match self.workspace {
             Workspace::Control => {
                 egui::SidePanel::left("control_sidebar")
-                    .default_width(355.0)
-                    .min_width(320.0)
-                    .max_width(480.0)
-                    .resizable(true)
+                    .resizable(false)
+                    .exact_width(355.0)
                     .show(ctx, |ui| {
                         let actions = draw_grbl_control_panel(
                             ui,
@@ -1233,138 +1419,7 @@ impl eframe::App for PlotterApp {
                         }
                     });
             }
-            Workspace::Settings => {
-                egui::SidePanel::left("settings_sidebar")
-                    .default_width(355.0)
-                    .min_width(320.0)
-                    .max_width(480.0)
-                    .resizable(true)
-                    .show(ctx, |ui| {
-                        ScrollArea::vertical()
-                            .id_salt("settings_sidebar_scroll")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                let actions = draw_machine_setup_panel(
-                                    ui,
-                                    &self.grbl,
-                                    &grbl_state,
-                                    &mut self.bed,
-                                    &mut self.pen,
-                                    &self.profiles,
-                                    &mut self.active_profile,
-                                    &mut self.profile_name_input,
-                                    &mut self.music,
-                                );
-
-                                if actions.fit_bed_view {
-                                    self.canvas.initialized_fit = false;
-                                }
-                                if actions.rebuild_gcode_now {
-                                    self.rebuild_gcode_from_studio_vector();
-                                }
-                                if let Some(name) = actions.load_profile {
-                                    if let Some(p) =
-                                        self.profiles.iter().find(|p| p.name == name).cloned()
-                                    {
-                                        self.bed = p.bed;
-                                        self.transform = p.transform;
-                                        self.pen = p.pen;
-                                        self.active_profile = name.clone();
-                                        self.canvas.initialized_fit = false;
-                                        self.rebuild_gcode_from_studio_vector();
-                                        self.persist_now();
-                                        self.set_toast(format!("Loaded profile '{name}'"), false);
-                                    }
-                                }
-                                if let Some(name) = actions.save_profile {
-                                    let prof = PlotterProfile {
-                                        name: name.clone(),
-                                        bed: self.bed.clone(),
-                                        transform: self.transform.clone(),
-                                        pen: self.pen.clone(),
-                                    };
-                                    if let Some(existing) =
-                                        self.profiles.iter_mut().find(|p| p.name == name)
-                                    {
-                                        *existing = prof;
-                                    } else {
-                                        self.profiles.push(prof);
-                                    }
-                                    self.active_profile = name.clone();
-                                    self.persist_now();
-                                    self.set_toast(format!("Saved profile '{name}'"), false);
-                                }
-                                if let Some(name) = actions.delete_profile {
-                                    self.profiles.retain(|p| p.name != name);
-                                    if self.active_profile == name {
-                                        self.active_profile.clear();
-                                    }
-                                    self.persist_now();
-                                    self.set_toast(format!("Deleted profile '{name}'"), false);
-                                }
-                                if actions.play_music {
-                                    let pen_up = match self.pen.mechanism {
-                                        PenMechanism::ZAxis => {
-                                            format!("G90 G0 Z{:.2}", self.pen.z_up_mm)
-                                        }
-                                        _ => self.pen.pen_up_cmd.clone(),
-                                    };
-                                    let cmds = generate_music_gcode(&self.music, &pen_up);
-                                    self.grbl.send_batch(cmds);
-                                    self.set_toast(
-                                        format!(
-                                            "Singing! (bounded to {:.0} cm up/down)",
-                                            self.music.max_travel_mm / 10.0
-                                        ),
-                                        false,
-                                    );
-                                }
-                                if actions.load_music_to_editor {
-                                    let pen_up = match self.pen.mechanism {
-                                        PenMechanism::ZAxis => {
-                                            format!("G90 G0 Z{:.2}", self.pen.z_up_mm)
-                                        }
-                                        _ => self.pen.pen_up_cmd.clone(),
-                                    };
-                                    let cmds = generate_music_gcode(&self.music, &pen_up);
-                                    self.gcode_text = cmds.join("\n");
-                                    self.gcode_dirty = false;
-                                    self.manual_gcode_mode = true;
-                                    self.workspace = Workspace::Gcode;
-                                    self.code_view_mode = CodeViewMode::Gcode;
-                                    self.set_toast(
-                                        "Loaded stepper music G-code into editor.",
-                                        false,
-                                    );
-                                }
-                                if actions.load_music_txt {
-                                    if let Some(path) = rfd::FileDialog::new()
-                                        .set_title("Load Music Notes (.txt)")
-                                        .add_filter("Text Notes", &["txt"])
-                                        .pick_file()
-                                    {
-                                        match fs::read_to_string(&path) {
-                                            Ok(contents) => {
-                                                self.music.notes_text = contents;
-                                                self.set_toast(
-                                                    format!("Loaded notes from {}", path.display()),
-                                                    false,
-                                                );
-                                            }
-                                            Err(e) => self.set_toast(
-                                                format!("Failed to read notes: {e}"),
-                                                true,
-                                            ),
-                                        }
-                                    }
-                                }
-                                if actions.open_music_file_tool {
-                                    self.music_file_tool_open = true;
-                                }
-                            });
-                    });
-            }
-            Workspace::Studio | Workspace::Gcode => {}
+            Workspace::Studio | Workspace::Gcode | Workspace::Music | Workspace::Settings => {}
         }
 
         // ============================================================
@@ -1372,7 +1427,7 @@ impl eframe::App for PlotterApp {
         // ============================================================
         let central_frame = if self.workspace == Workspace::Studio {
             egui::Frame::new()
-                .fill(Color32::from_rgb(19, 24, 30))
+                .fill(studio_pal.backdrop)
                 .inner_margin(egui::Margin::ZERO)
         } else {
             egui::Frame::central_panel(&ctx.style())
@@ -1380,8 +1435,117 @@ impl eframe::App for PlotterApp {
         egui::CentralPanel::default()
             .frame(central_frame)
             .show(ctx, |ui| match self.workspace {
-            Workspace::Control | Workspace::Settings => {
+            Workspace::Control => {
                 self.draw_bed_preview_canvas(ui, grbl_state.connected, grbl_state.mpos);
+            }
+            Workspace::Music => {
+                let pen_up = self.pen_up_gcode();
+                let actions = draw_music_workspace(ui, &grbl_state, &mut self.music, &pen_up);
+                if actions.play_music {
+                    let cmds = generate_music_gcode(&self.music, &pen_up);
+                    self.grbl.send_batch(cmds);
+                    self.set_toast(
+                        format!(
+                            "Singing! (bounded to {:.0} cm up/down)",
+                            self.music.max_travel_mm / 10.0
+                        ),
+                        false,
+                    );
+                }
+                if actions.load_music_to_editor {
+                    let cmds = generate_music_gcode(&self.music, &pen_up);
+                    self.gcode_text = cmds.join("\n");
+                    self.gcode_dirty = false;
+                    self.manual_gcode_mode = true;
+                    self.workspace = Workspace::Gcode;
+                    self.code_view_mode = CodeViewMode::Gcode;
+                    self.set_toast("Loaded stepper music G-code into editor.", false);
+                }
+                if actions.load_music_txt {
+                    if let Some(path) = rfd::FileDialog::new()
+                        .set_title("Load Music Notes (.txt)")
+                        .add_filter("Text Notes", &["txt"])
+                        .pick_file()
+                    {
+                        match fs::read_to_string(&path) {
+                            Ok(contents) => {
+                                self.music.notes_text = contents;
+                                self.set_toast("Loaded music notes from file.", false);
+                            }
+                            Err(e) => self.set_toast(format!("Failed to read notes: {e}"), true),
+                        }
+                    }
+                }
+                if actions.open_music_file_tool {
+                    self.music_file_tool_open = true;
+                }
+            }
+            Workspace::Settings => {
+                let actions = draw_settings_page(
+                    ui,
+                    &mut self.settings_section,
+                    self.theme,
+                    &mut self.canvas.show_travel_moves,
+                    &mut self.canvas.show_grid,
+                    &mut self.jog_step_mm,
+                    &mut self.jog_feed,
+                    &mut self.bed,
+                    &mut self.pen,
+                    &self.grbl,
+                    &grbl_state,
+                    &self.profiles,
+                    &mut self.active_profile,
+                    &mut self.profile_name_input,
+                );
+                if actions.close_settings {
+                    self.workspace = Workspace::Control;
+                }
+                if let Some(new_theme) = actions.theme_changed {
+                    self.theme = new_theme;
+                    self.theme.apply(ctx);
+                }
+                if actions.fit_bed_view {
+                    self.canvas.initialized_fit = false;
+                }
+                if actions.rebuild_gcode_now {
+                    self.rebuild_gcode_from_studio_vector();
+                }
+                if let Some(name) = actions.load_profile {
+                    if let Some(p) = self.profiles.iter().find(|p| p.name == name).cloned() {
+                        self.bed = p.bed;
+                        self.transform = p.transform;
+                        self.pen = p.pen;
+                        self.active_profile = name.clone();
+                        self.canvas.initialized_fit = false;
+                        self.rebuild_gcode_from_studio_vector();
+                        self.persist_now();
+                        self.set_toast(format!("Loaded profile '{name}'"), false);
+                    }
+                }
+                if let Some(name) = actions.save_profile {
+                    let prof = PlotterProfile {
+                        name: name.clone(),
+                        bed: self.bed.clone(),
+                        transform: self.transform.clone(),
+                        pen: self.pen.clone(),
+                    };
+                    if let Some(existing) = self.profiles.iter_mut().find(|p| p.name == name) {
+                        *existing = prof;
+                    } else {
+                        self.profiles.push(prof);
+                    }
+                    self.active_profile = name.clone();
+                    self.persist_now();
+                    self.set_toast(format!("Saved profile '{name}'"), false);
+                }
+                if let Some(name) = actions.delete_profile {
+                    self.profiles.retain(|p| p.name != name);
+                    if self.active_profile == name {
+                        self.active_profile.clear();
+                    }
+                    self.persist_now();
+                    self.set_toast(format!("Deleted profile '{name}'"), false);
+                }
             }
             Workspace::Studio => {
                 if self.studio.preview_fullscreen {
@@ -2435,6 +2599,18 @@ impl eframe::App for PlotterApp {
                     self.set_toast(format!("Singing '{}'!", loaded.filename), false);
                 }
             }
+        }
+
+        // Auto-save whenever any setting changes (debounced 400ms)
+        let fp = self.settings_fingerprint();
+        if self.last_settings_hash == 0 {
+            self.last_settings_hash = fp;
+        } else if fp != self.last_settings_hash
+            && self.last_settings_save.elapsed() >= std::time::Duration::from_millis(400)
+        {
+            self.last_settings_hash = fp;
+            self.last_settings_save = Instant::now();
+            self.persist_now();
         }
     }
 }

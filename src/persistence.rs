@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 
+use crate::music::MusicAxis;
 use crate::types::{BedSettings, PaperPreset, PenMechanism, PenSettings, TransformSettings, VectorQuality};
 
 #[derive(Debug, Clone)]
@@ -19,6 +20,16 @@ pub struct PersistedState {
     pub last_mpos: [f64; 3],
     pub has_last_pos: bool,
     pub active_profile: String,
+    pub theme_dark: bool,
+    pub jog_step_mm: f64,
+    pub jog_feed: u32,
+    pub show_travel_moves: bool,
+    pub show_grid: bool,
+    pub music_bpm: u32,
+    pub music_max_travel_mm: f64,
+    pub music_steps_per_mm: f64,
+    pub music_axis: MusicAxis,
+    pub music_notes_text: String,
     pub bed: BedSettings,
     pub transform: TransformSettings,
     pub pen: PenSettings,
@@ -34,6 +45,16 @@ impl Default for PersistedState {
             last_mpos: [0.0; 3],
             has_last_pos: false,
             active_profile: String::new(),
+            theme_dark: false,
+            jog_step_mm: 10.0,
+            jog_feed: 2000,
+            show_travel_moves: true,
+            show_grid: true,
+            music_bpm: 130,
+            music_max_travel_mm: 90.0,
+            music_steps_per_mm: 80.0,
+            music_axis: MusicAxis::X,
+            music_notes_text: String::new(),
             bed: BedSettings::default(),
             transform: TransformSettings::default(),
             pen: PenSettings::default(),
@@ -120,6 +141,7 @@ fn write_settings_block(
     out.push_str(&format!("{prefix}pen_opt={}\n", pen.optimize_paths));
     out.push_str(&format!("{prefix}pen_home={}\n", pen.return_home_at_end));
     out.push_str(&format!("{prefix}pen_m84={}\n", pen.disable_motors_at_end));
+    out.push_str(&format!("{prefix}pen_finish_tune={}\n", pen.play_finish_tune));
     out.push_str(&format!("{prefix}pen_qual={:?}\n", pen.quality));
 }
 
@@ -228,6 +250,9 @@ fn parse_settings_block(
     if let Some(v) = get("pen_m84").and_then(|s| s.parse().ok()) {
         pen.disable_motors_at_end = v;
     }
+    if let Some(v) = get("pen_finish_tune").and_then(|s| s.parse().ok()) {
+        pen.play_finish_tune = v;
+    }
     if let Some(s) = get("pen_qual") {
         pen.quality = match s.as_str() {
             "High" => VectorQuality::High,
@@ -248,6 +273,16 @@ pub fn save_state(state: &PersistedState) {
     ));
     out.push_str(&format!("has_last_pos={}\n", state.has_last_pos));
     out.push_str(&format!("active_profile={}\n", escape_val(&state.active_profile)));
+    out.push_str(&format!("theme_dark={}\n", state.theme_dark));
+    out.push_str(&format!("jog_step_mm={}\n", state.jog_step_mm));
+    out.push_str(&format!("jog_feed={}\n", state.jog_feed));
+    out.push_str(&format!("show_travel_moves={}\n", state.show_travel_moves));
+    out.push_str(&format!("show_grid={}\n", state.show_grid));
+    out.push_str(&format!("music_bpm={}\n", state.music_bpm));
+    out.push_str(&format!("music_max_travel_mm={}\n", state.music_max_travel_mm));
+    out.push_str(&format!("music_steps_per_mm={}\n", state.music_steps_per_mm));
+    out.push_str(&format!("music_axis={:?}\n", state.music_axis));
+    out.push_str(&format!("music_notes_text={}\n", escape_val(&state.music_notes_text)));
 
     write_settings_block(&mut out, "cur_", &state.bed, &state.transform, &state.pen);
 
@@ -295,6 +330,40 @@ pub fn load_state() -> PersistedState {
     }
     if let Some(v) = map.get("active_profile") {
         state.active_profile = unescape_val(v);
+    }
+    if let Some(v) = map.get("theme_dark").and_then(|s| s.parse().ok()) {
+        state.theme_dark = v;
+    }
+    if let Some(v) = map.get("jog_step_mm").and_then(|s| s.parse::<f64>().ok()) {
+        state.jog_step_mm = v.clamp(0.1, 200.0);
+    }
+    if let Some(v) = map.get("jog_feed").and_then(|s| s.parse::<u32>().ok()) {
+        state.jog_feed = v.clamp(50, 20000);
+    }
+    if let Some(v) = map.get("show_travel_moves").and_then(|s| s.parse().ok()) {
+        state.show_travel_moves = v;
+    }
+    if let Some(v) = map.get("show_grid").and_then(|s| s.parse().ok()) {
+        state.show_grid = v;
+    }
+    if let Some(v) = map.get("music_bpm").and_then(|s| s.parse::<u32>().ok()) {
+        state.music_bpm = v.clamp(40, 300);
+    }
+    if let Some(v) = map.get("music_max_travel_mm").and_then(|s| s.parse::<f64>().ok()) {
+        state.music_max_travel_mm = v.clamp(10.0, 300.0);
+    }
+    if let Some(v) = map.get("music_steps_per_mm").and_then(|s| s.parse::<f64>().ok()) {
+        state.music_steps_per_mm = v.clamp(5.0, 2000.0);
+    }
+    if let Some(v) = map.get("music_axis") {
+        state.music_axis = match v.as_str() {
+            "Y" => MusicAxis::Y,
+            "XY" => MusicAxis::XY,
+            _ => MusicAxis::X,
+        };
+    }
+    if let Some(v) = map.get("music_notes_text") {
+        state.music_notes_text = unescape_val(v);
     }
 
     parse_settings_block(

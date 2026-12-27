@@ -218,6 +218,32 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
     let mut awaiting_ok = false;
     let mut last_poll = Instant::now();
     let mut stream_start: Option<Instant> = None;
+    let mut consecutive_eof: u8 = 0;
+
+    let drop_connection = |port: &mut Option<Box<dyn serialport::SerialPort>>,
+                           reader: &mut Option<BufReader<Box<dyn serialport::SerialPort>>>,
+                           streaming: &mut bool,
+                           paused: &mut bool,
+                           awaiting_ok: &mut bool,
+                           stream_queue: &mut Vec<String>,
+                           stream_idx: &mut usize,
+                           reason: String| {
+        *port = None;
+        *reader = None;
+        *streaming = false;
+        *paused = false;
+        *awaiting_ok = false;
+        stream_queue.clear();
+        *stream_idx = 0;
+        if let Ok(mut s) = state.lock() {
+            s.connected = false;
+            s.streaming = false;
+            s.paused = false;
+            s.status = MachineStatus::Disconnected;
+            s.limit_pins.clear();
+            s.push_log(LogDirection::Error, reason);
+        }
+    };
 
     loop {
         // 1. Drain any incoming UI commands
@@ -288,8 +314,19 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
                     }
                     if let Some(p) = port.as_mut() {
                         if let Err(e) = writeln!(p, "{clean}") {
-                            if let Ok(mut s) = state.lock() {
-                                s.push_log(LogDirection::Error, format!("Write error: {e}"));
+                            if e.kind() != std::io::ErrorKind::TimedOut {
+                                drop_connection(
+                                    &mut port,
+                                    &mut reader,
+                                    &mut streaming,
+                                    &mut paused,
+                                    &mut awaiting_ok,
+                                    &mut stream_queue,
+                                    &mut stream_idx,
+                                    format!("Connection lost (write failed): {e}"),
+                                );
+                            } else if let Ok(mut s) = state.lock() {
+                                s.push_log(LogDirection::Error, format!("Write timeout: {e}"));
                             }
                         } else {
                             let _ = p.flush();
@@ -432,8 +469,20 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
         // 3. Poll real-time GRBL status (`?`) every 250ms
         if let Some(p) = port.as_mut() {
             if last_poll.elapsed() >= Duration::from_millis(250) {
-                let _ = p.write_all(b"?");
-                let _ = p.flush();
+                if let Err(e) = p.write_all(b"?").and_then(|_| p.flush()) {
+                    if e.kind() != std::io::ErrorKind::TimedOut {
+                        drop_connection(
+                            &mut port,
+                            &mut reader,
+                            &mut streaming,
+                            &mut paused,
+                            &mut awaiting_ok,
+                            &mut stream_queue,
+                            &mut stream_idx,
+                            format!("Connection lost: {e}"),
+                        );
+                    }
+                }
                 last_poll = Instant::now();
             }
         }
@@ -442,8 +491,24 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
         if let Some(r) = reader.as_mut() {
             let mut line = String::new();
             match r.read_line(&mut line) {
-                Ok(0) => {}
+                Ok(0) => {
+                    consecutive_eof = consecutive_eof.saturating_add(1);
+                    if consecutive_eof >= 6 {
+                        consecutive_eof = 0;
+                        drop_connection(
+                            &mut port,
+                            &mut reader,
+                            &mut streaming,
+                            &mut paused,
+                            &mut awaiting_ok,
+                            &mut stream_queue,
+                            &mut stream_idx,
+                            "Connection lost: serial port closed.".to_string(),
+                        );
+                    }
+                }
                 Ok(_) => {
+                    consecutive_eof = 0;
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -479,8 +544,22 @@ fn grbl_worker_loop(rx: Receiver<WorkerCommand>, state: Arc<Mutex<GrblSharedStat
                         s.push_log(LogDirection::Rx, trimmed.to_string());
                     }
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {}
-                Err(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+                    consecutive_eof = 0;
+                }
+                Err(e) => {
+                    consecutive_eof = 0;
+                    drop_connection(
+                        &mut port,
+                        &mut reader,
+                        &mut streaming,
+                        &mut paused,
+                        &mut awaiting_ok,
+                        &mut stream_queue,
+                        &mut stream_idx,
+                        format!("Connection lost: {e}"),
+                    );
+                }
             }
         } else {
             thread::sleep(Duration::from_millis(30));

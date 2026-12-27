@@ -410,6 +410,84 @@ pub fn generate_music_gcode(settings: &MusicSettings, pen_up_cmd: &str) -> Vec<S
     cmds
 }
 
+/// Cheerful washing-machine-style end-of-cycle chime played on the stepper motor before homing.
+pub fn generate_finish_tune_gcode(music: &MusicSettings, pen_up_cmd: &str) -> Vec<String> {
+    let tune_settings = MusicSettings {
+        notes_text: "BPM=160 GAP=20ms E5:0.4 G#5:0.4 B5:0.4 E6:0.8 R:0.25 B5:0.35 E6:1.2".to_string(),
+        bpm: 160,
+        steps_per_mm: music.steps_per_mm,
+        max_travel_mm: 10.0,
+        axis: music.axis,
+        pad_octave: 5,
+        pad_use_flats: false,
+        pad_beats: 0.5,
+    };
+    generate_music_gcode(&tune_settings, pen_up_cmd)
+}
+
+#[derive(Debug, Clone)]
+pub struct MusicRollNote {
+    pub label: String,
+    pub hz: f64,
+    pub start_sec: f64,
+    pub dur_sec: f64,
+}
+
+/// Parse `settings.notes_text` into timed pitch blocks for the Live Stepper Piano-Roll.
+pub fn parse_music_roll(settings: &MusicSettings) -> Vec<MusicRollNote> {
+    let mut bpm = settings.bpm.max(30) as f64;
+    let mut cur_t = 0.0f64;
+    let mut out = Vec::new();
+
+    for raw_line in settings.notes_text.lines() {
+        let code = raw_line.split(';').next().unwrap_or("").trim();
+        if code.is_empty() {
+            continue;
+        }
+        for raw_tok in code.split_whitespace() {
+            let token = raw_tok.trim();
+            if token.is_empty() || token == "|" {
+                continue;
+            }
+            if let Some((key, val)) = token.split_once('=') {
+                let ku = key.trim().to_ascii_uppercase();
+                let vt = val.trim();
+                if ku == "BPM" || ku == "TEMPO" {
+                    if let Ok(b) = vt.parse::<f64>() {
+                        if b >= 20.0 {
+                            bpm = b.clamp(20.0, 480.0);
+                        }
+                    }
+                }
+                continue;
+            }
+            if token.eq_ignore_ascii_case("LEGATO") || token.eq_ignore_ascii_case("STACCATO") {
+                continue;
+            }
+            let clean_tok = token.trim_end_matches('~');
+            let (note_part, dur) = if let Some((n, b)) = clean_tok.split_once(':') {
+                (n, parse_duration(b))
+            } else {
+                (clean_tok, NoteDuration::Beats(1.0))
+            };
+            let dur_sec = match dur {
+                NoteDuration::Beats(b) => b * (60.0 / bpm),
+                NoteDuration::Seconds(s) => s,
+            };
+            if let Some(hz) = note_to_hz(note_part) {
+                out.push(MusicRollNote {
+                    label: note_part.to_string(),
+                    hz,
+                    start_sec: cur_t,
+                    dur_sec,
+                });
+            }
+            cur_t += dur_sec;
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

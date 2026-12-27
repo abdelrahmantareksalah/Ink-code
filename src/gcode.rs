@@ -448,6 +448,44 @@ fn emit_pen_down(buf: &mut String, line_no: &mut usize, pen: &PenSettings) {
     }
 }
 
+/// Typical CoreXY / 2020 pen plotter acceleration (mm/s²) used for kinematic time estimation.
+const DEFAULT_ACCEL_MM_S2: f64 = 400.0;
+/// Per-command GRBL serial/planner overhead (seconds).
+const CMD_OVERHEAD_SEC: f64 = 0.008;
+
+/// Estimate trapezoidal/triangular move duration (seconds) for a segment of length `dist`
+/// given `v_entry`, `v_exit`, and cruise speed `v_max` (all in mm/s).
+fn estimate_move_seconds(dist: f64, v_max: f64, v_entry: f64, v_exit: f64) -> f64 {
+    if dist <= 1e-6 || v_max <= 1e-6 {
+        return 0.0;
+    }
+    let a = DEFAULT_ACCEL_MM_S2;
+    let ve = v_entry.min(v_max);
+    let vx = v_exit.min(v_max);
+    let d_ramp = ((v_max * v_max) - 0.5 * (ve * ve + vx * vx)) / a;
+    let motion_t = if dist >= d_ramp {
+        let d_cruise = dist - d_ramp.max(0.0);
+        (v_max - ve).max(0.0) / a + (v_max - vx).max(0.0) / a + d_cruise / v_max
+    } else {
+        let v_peak = (a * dist + 0.5 * (ve * ve + vx * vx)).sqrt().min(v_max);
+        (2.0 * v_peak - ve - vx).max(0.0) / a
+    };
+    motion_t + CMD_OVERHEAD_SEC
+}
+
+/// Junction speed factor in `[0.0, 1.0]` based on turning angle between consecutive unit directions.
+fn junction_speed_factor(prev_dir: Option<(f64, f64)>, cur_dir: (f64, f64)) -> f64 {
+    let Some(p) = prev_dir else {
+        return 0.0;
+    };
+    let cos_t = (p.0 * cur_dir.0 + p.1 * cur_dir.1).clamp(-1.0, 1.0);
+    if cos_t <= 0.0 {
+        0.0
+    } else {
+        cos_t * cos_t
+    }
+}
+
 pub fn compute_polyline_stats(
     polylines: &[Polyline],
     pen: &PenSettings,
@@ -462,8 +500,21 @@ pub fn compute_polyline_stats(
     let mut min_y = f64::INFINITY;
     let mut max_x = f64::NEG_INFINITY;
     let mut max_y = f64::NEG_INFINITY;
+
+    let draw_speed = (pen.feed_rate as f64 / 60.0).max(1.0);
+    let travel_speed = (pen.travel_rate as f64 / 60.0).max(1.0);
+    let z_stroke_sec = match pen.mechanism {
+        PenMechanism::ServoPwm => 0.0,
+        PenMechanism::ZAxis | PenMechanism::CombinedServoAndZ => {
+            let dz = (pen.z_up_mm - pen.z_down_mm).abs();
+            let z_speed = (pen.z_feed_rate as f64 / 60.0).max(1.0);
+            (2.0 * dz) / z_speed
+        }
+    };
+
     let mut cursor = Point2::new(0.0, 0.0);
     let mut total_dwell = 0.0;
+    let mut motion_sec = 0.0;
 
     for poly in polylines {
         if poly.len() < 2 {
@@ -471,8 +522,10 @@ pub fn compute_polyline_stats(
         }
         stats.path_count += 1;
         let start = poly[0];
-        stats.travel_distance_mm += cursor.dist(start);
-        total_dwell += pen.dwell_sec * 2.0;
+        let travel_d = cursor.dist(start);
+        stats.travel_distance_mm += travel_d;
+        motion_sec += estimate_move_seconds(travel_d, travel_speed, 0.0, 0.0);
+        total_dwell += pen.dwell_sec * 2.0 + z_stroke_sec;
 
         for pt in poly {
             min_x = min_x.min(pt.x);
@@ -481,9 +534,32 @@ pub fn compute_polyline_stats(
             max_y = max_y.max(pt.y);
         }
 
-        for w in poly.windows(2) {
-            stats.draw_distance_mm += w[0].dist(w[1]);
+        let mut prev_dir: Option<(f64, f64)> = None;
+        for i in 0..(poly.len() - 1) {
+            let a = poly[i];
+            let b = poly[i + 1];
+            let d = a.dist(b);
+            if d <= 1e-6 {
+                continue;
+            }
+            let dir = ((b.x - a.x) / d, (b.y - a.y) / d);
+            let v_entry = draw_speed * junction_speed_factor(prev_dir, dir);
+            let v_exit = if i + 2 < poly.len() {
+                let c = poly[i + 2];
+                let d_next = b.dist(c);
+                if d_next > 1e-6 {
+                    let next_dir = ((c.x - b.x) / d_next, (c.y - b.y) / d_next);
+                    draw_speed * junction_speed_factor(Some(dir), next_dir)
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            motion_sec += estimate_move_seconds(d, draw_speed, v_entry, v_exit);
+            stats.draw_distance_mm += d;
             stats.draw_segments += 1;
+            prev_dir = Some(dir);
         }
         stats.travel_segments += 1;
         cursor = *poly.last().unwrap();
@@ -491,7 +567,9 @@ pub fn compute_polyline_stats(
 
     if stats.path_count > 0 {
         if pen.return_home_at_end {
-            stats.travel_distance_mm += cursor.dist(Point2::new(0.0, 0.0));
+            let ret_d = cursor.dist(Point2::new(0.0, 0.0));
+            stats.travel_distance_mm += ret_d;
+            motion_sec += estimate_move_seconds(ret_d, travel_speed, 0.0, 0.0);
         }
         stats.bounds_min = Some(Point2::new(min_x, min_y));
         stats.bounds_max = Some(Point2::new(max_x, max_y));
@@ -499,11 +577,7 @@ pub fn compute_polyline_stats(
             min_x >= 0.0 && max_x <= bed.width_mm && min_y >= 0.0 && max_y <= bed.height_mm;
     }
 
-    let draw_speed = (pen.feed_rate as f64 / 60.0).max(1.0);
-    let travel_speed = (pen.travel_rate as f64 / 60.0).max(1.0);
-    stats.estimated_seconds =
-        stats.draw_distance_mm / draw_speed + stats.travel_distance_mm / travel_speed + total_dwell;
-
+    stats.estimated_seconds = motion_sec + total_dwell;
     stats
 }
 
@@ -582,6 +656,8 @@ pub fn parse_gcode(
     let mut max_y = f64::NEG_INFINITY;
     let mut in_path = false;
     let mut total_dwell = 0.0;
+    let mut prev_dir: Option<(f64, f64)> = None;
+    let mut prev_was_draw = false;
 
     for (line_idx, raw_line) in gcode.lines().enumerate() {
         let line = strip_gcode_comments(raw_line).trim().to_uppercase();
@@ -658,12 +734,19 @@ pub fn parse_gcode(
         }
         if is_dwell {
             if let Some(p) = p_val {
-                total_dwell += p;
+                // GRBL uses seconds (e.g. G4 P0.25); some CAM postprocessors emit ms (e.g. G4 P250).
+                total_dwell += if p >= 50.0 { p / 1000.0 } else { p };
             }
             continue;
         }
         if let Some(z) = z_val {
-            cur_z = if absolute { z } else { cur_z + z };
+            let next_z = if absolute { z } else { cur_z + z };
+            let dz = (next_z - cur_z).abs();
+            if dz > 1e-4 && x_val.is_none() && y_val.is_none() {
+                let z_feed = (pen.z_feed_rate as f64 / 60.0).max(1.0);
+                stats.estimated_seconds += estimate_move_seconds(dz, z_feed, 0.0, 0.0);
+            }
+            cur_z = next_z;
         }
 
         let has_xy_or_arc = x_val.is_some()
@@ -738,6 +821,22 @@ pub fn parse_gcode(
                     gcode_line: line_idx,
                 });
 
+                let dir = ((b.x - a.x) / dist, (b.y - a.y) / dist);
+                let speed = if pen_is_down {
+                    (cur_draw_feed / 60.0).max(1.0)
+                } else {
+                    (cur_travel_feed / 60.0).max(1.0)
+                };
+                let v_entry = if prev_was_draw == pen_is_down {
+                    speed * junction_speed_factor(prev_dir, dir)
+                } else {
+                    0.0
+                };
+                let v_exit = if move_pts.len() > 2 { speed * 0.8 } else { 0.0 };
+                stats.estimated_seconds += estimate_move_seconds(dist, speed, v_entry, v_exit);
+                prev_dir = Some(dir);
+                prev_was_draw = pen_is_down;
+
                 if pen_is_down {
                     if !in_path {
                         stats.path_count += 1;
@@ -745,7 +844,6 @@ pub fn parse_gcode(
                     }
                     stats.draw_segments += 1;
                     stats.draw_distance_mm += dist;
-                    stats.estimated_seconds += dist / (cur_draw_feed / 60.0).max(1.0);
 
                     for pt in [a, b] {
                         min_x = min_x.min(pt.x);
@@ -757,7 +855,6 @@ pub fn parse_gcode(
                     in_path = false;
                     stats.travel_segments += 1;
                     stats.travel_distance_mm += dist;
-                    stats.estimated_seconds += dist / (cur_travel_feed / 60.0).max(1.0);
                 }
             }
             cursor = target;
@@ -1334,5 +1431,38 @@ N70 G00 Z5.0
         assert_eq!(exact.travel_modified_count, 1);
         assert!(exact.gcode.contains("G00 X10 Y20 F250000"));
         assert!(exact.gcode.contains("G01 X20 Y20 F120000"));
+    }
+
+    #[test]
+    fn kinematic_timer_accounts_for_short_segments_and_ms_dwell() {
+        let pen = PenSettings {
+            feed_rate: 2400,
+            travel_rate: 3000,
+            dwell_sec: 0.0,
+            ..Default::default()
+        };
+        let bed = BedSettings::default();
+        // 100mm straight line vs 100x 1mm zigzag corners (same total distance)
+        let straight = vec![vec![Point2::new(0.0, 0.0), Point2::new(100.0, 0.0)]];
+        let mut zigzag = Vec::new();
+        for i in 0..=100 {
+            zigzag.push(Point2::new(i as f64, if i % 2 == 0 { 0.0 } else { 1.0 }));
+        }
+        let s_straight = compute_polyline_stats(&straight, &pen, &bed);
+        let s_zigzag = compute_polyline_stats(&[zigzag], &pen, &bed);
+        assert!(
+            s_zigzag.estimated_seconds > s_straight.estimated_seconds * 2.0,
+            "short cornered segments ({:.2}s) should take >2x longer than straight ({:.2}s)",
+            s_zigzag.estimated_seconds,
+            s_straight.estimated_seconds
+        );
+
+        let gcode_ms = "G21\nG90\nG0 X0 Y0\nM3 S100\nG4 P250\nG1 X40 Y0 F2400\nM5\n";
+        let (_, stats_ms) = parse_gcode(gcode_ms, &pen, &bed);
+        assert!(
+            stats_ms.estimated_seconds < 5.0,
+            "G4 P250 should be treated as 0.25s, not 250s (got {:.2}s)",
+            stats_ms.estimated_seconds
+        );
     }
 }

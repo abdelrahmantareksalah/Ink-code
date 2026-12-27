@@ -14,22 +14,15 @@ mod vectorizer;
 use eframe::egui;
 
 fn load_app_icon() -> Option<egui::IconData> {
-    let candidates = [
-        std::path::PathBuf::from("assets/icon.png"),
-        std::path::PathBuf::from("icon.png"),
-    ];
-    for path in candidates {
-        if let Ok(img) = image::open(&path) {
-            let rgba = img.into_rgba8();
-            let (width, height) = rgba.dimensions();
-            return Some(egui::IconData {
-                rgba: rgba.into_raw(),
-                width,
-                height,
-            });
-        }
-    }
-    None
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.into_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
 }
 
 fn main() -> eframe::Result<()> {
@@ -50,21 +43,8 @@ fn main() -> eframe::Result<()> {
         "Ink Code",
         options,
         Box::new(|cc| {
-            configure_lasergrbl_dark_theme(&cc.egui_ctx);
+            ui::theme::AppTheme::Light.apply(&cc.egui_ctx);
             Ok(Box::new(ui::PlotterApp::new(cc)))
         }),
     )
-}
-
-fn configure_lasergrbl_dark_theme(ctx: &egui::Context) {
-    let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = egui::Color32::from_rgb(19, 24, 30);
-    visuals.panel_fill = egui::Color32::from_rgb(24, 30, 38);
-    visuals.extreme_bg_color = egui::Color32::from_rgb(14, 18, 23);
-    visuals.faint_bg_color = egui::Color32::from_rgb(30, 38, 48);
-    visuals.selection.bg_fill = egui::Color32::from_rgb(36, 118, 182);
-    visuals.widgets.inactive.bg_fill = egui::Color32::from_rgb(36, 45, 57);
-    visuals.widgets.hovered.bg_fill = egui::Color32::from_rgb(48, 62, 78);
-    visuals.widgets.active.bg_fill = egui::Color32::from_rgb(41, 128, 185);
-    ctx.set_visuals(visuals);
 }

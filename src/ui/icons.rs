@@ -466,7 +466,7 @@ pub fn icon_tab<T: PartialEq>(ui: &mut Ui, current: &mut T, value: T, icon: Icon
     let gap = 5.0;
     let font_id = egui::TextStyle::Button.resolve(ui.style());
     let fg = if selected {
-        ui.visuals().strong_text_color()
+        Color32::WHITE
     } else {
         ui.visuals().text_color()
     };

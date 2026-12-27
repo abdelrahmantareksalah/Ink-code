@@ -1,12 +1,15 @@
+use std::time::Instant;
+
 use egui::{
     Align2, Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, Ui, Vec2,
 };
 
 use crate::sketch::{shape_to_vector_doc, SketchShape};
 use crate::types::{
-    BedSettings, PlotStats, Point2, ToolpathSegment, TransformSettings,
+    format_duration, BedSettings, PlotStats, Point2, ToolpathSegment, TransformSettings,
 };
 use crate::ui::icons::{icon_button, Icon};
+use crate::ui::theme::ThemePalette;
 
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +43,8 @@ pub struct BedCanvasState {
     pub show_handles: bool,
     pub sim_progress: f32,
     pub sim_playing: bool,
+    pub sim_speed: f32,
+    pub sim_last_frame: Instant,
     pub hover_mm: Option<Point2>,
     drag_mode: DragMode,
     drag_start_mm: Point2,
@@ -59,6 +64,8 @@ impl Default for BedCanvasState {
             show_handles: true,
             sim_progress: 1.0,
             sim_playing: false,
+            sim_speed: 5.0,
+            sim_last_frame: Instant::now(),
             hover_mm: None,
             drag_mode: DragMode::None,
             drag_start_mm: Point2::new(0.0, 0.0),
@@ -472,10 +479,13 @@ impl BedCanvasState {
             context_menu_fn(ui);
         });
 
-        // Advance simulation playback if playing
+        // Advance simulation playback if playing (using wall-clock dt & real plot speed)
+        let now = Instant::now();
+        let dt = now.duration_since(self.sim_last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.sim_last_frame = now;
         if self.sim_playing && !segments.is_empty() {
-            let dt = ui.input(|i| i.stable_dt);
-            self.sim_progress += dt * 0.14;
+            let total_sec = (stats.estimated_seconds as f32).max(1.5);
+            self.sim_progress += (dt * self.sim_speed) / total_sec;
             if self.sim_progress >= 1.0 {
                 self.sim_progress = 1.0;
                 self.sim_playing = false;
@@ -484,23 +494,24 @@ impl BedCanvasState {
         }
 
         // === PAINTING ===
+        let pal = ThemePalette::from_ui(ui);
         let painter = ui.painter_at(rect);
 
-        // Background (LaserGRBL dark engineering backdrop)
-        painter.rect_filled(rect, 4.0, Color32::from_rgb(18, 22, 27));
+        // Background (drafting backdrop)
+        painter.rect_filled(rect, 4.0, pal.backdrop);
 
         // Bed Surface
         let bed_tl = mm_to_screen(Point2::new(0.0, bed.height_mm));
         let bed_br = mm_to_screen(Point2::new(bed.width_mm, 0.0));
         let bed_rect = Rect::from_two_pos(bed_tl, bed_br);
-        painter.rect_filled(bed_rect, 2.0, Color32::from_rgb(28, 35, 44));
+        painter.rect_filled(bed_rect, 4.0, pal.bed_paper);
 
         // Grid & Ruler Ticks
         if self.show_grid && bed.grid_size_mm >= 1.0 {
             let step = bed.grid_size_mm;
-            let minor_stroke = Stroke::new(1.0_f32, Color32::from_rgb(42, 54, 68));
-            let major_stroke = Stroke::new(1.0_f32, Color32::from_rgb(58, 76, 96));
-            let label_color = Color32::from_rgb(130, 148, 168);
+            let minor_stroke = Stroke::new(1.0_f32, pal.grid_minor);
+            let major_stroke = Stroke::new(1.0_f32, pal.grid_major);
+            let label_color = pal.text_muted;
 
             let mut x = 0.0;
             let mut idx = 0;
@@ -573,47 +584,75 @@ impl BedCanvasState {
 
         // Bed Border (red when out of bounds, crisp steel-blue otherwise)
         let bed_border = if !stats.in_bounds && !segments.is_empty() {
-            Stroke::new(2.5_f32, Color32::from_rgb(231, 76, 60))
+            Stroke::new(2.5_f32, pal.status_err)
         } else {
-            Stroke::new(2.0_f32, Color32::from_rgb(80, 115, 150))
+            Stroke::new(2.0_f32, pal.border)
         };
-        painter.rect_stroke(bed_rect, 2.0, bed_border, egui::StrokeKind::Outside);
+        painter.rect_stroke(bed_rect, 4.0, bed_border, egui::StrokeKind::Outside);
 
         // Origin (0,0) Axes (Red X, Green Y — classic CNC/GRBL convention)
         let o = mm_to_screen(Point2::new(0.0, 0.0));
         let ox = mm_to_screen(Point2::new(22.0, 0.0));
         let oy = mm_to_screen(Point2::new(0.0, 22.0));
-        painter.line_segment([o, ox], Stroke::new(2.2_f32, Color32::from_rgb(231, 76, 60)));
-        painter.line_segment([o, oy], Stroke::new(2.2_f32, Color32::from_rgb(46, 204, 113)));
-        painter.circle_filled(o, 3.5, Color32::from_rgb(241, 196, 15));
+        painter.line_segment([o, ox], Stroke::new(2.2_f32, Color32::from_rgb(220, 38, 38)));
+        painter.line_segment([o, oy], Stroke::new(2.2_f32, Color32::from_rgb(21, 128, 61)));
+        painter.circle_filled(o, 3.5, Color32::from_rgb(167, 58, 0));
 
-        // Toolpath Rendering (supports simulation scrubber!)
-        let visible_count = if segments.is_empty() {
-            0
-        } else {
-            ((segments.len() as f32 * self.sim_progress).ceil() as usize).clamp(1, segments.len())
-        };
-
+        // Toolpath Rendering (distance-weighted simulation with smooth active-segment interpolation!)
         let draw_color = if !stats.in_bounds {
-            Color32::from_rgb(235, 95, 85)
+            pal.status_err
         } else {
-            Color32::from_rgb(56, 217, 169) // Vivid plotter ink cyan-green
+            pal.draw_ink
         };
-        let travel_color = Color32::from_rgba_unmultiplied(245, 159, 60, 95);
+        let travel_color = pal.travel_ink;
         let draw_stroke = Stroke::new(1.6_f32, draw_color);
+        let ghost_stroke = Stroke::new(
+            1.1_f32,
+            Color32::from_rgba_unmultiplied(draw_color.r(), draw_color.g(), draw_color.b(), 45),
+        );
         let travel_stroke = Stroke::new(1.0_f32, travel_color);
 
         let mut sim_head: Option<(Pos2, bool)> = None;
-
-        for seg in segments.iter().take(visible_count) {
-            let p0 = mm_to_screen(seg.from);
-            let p1 = mm_to_screen(seg.to);
-            if seg.is_draw {
-                painter.line_segment([p0, p1], draw_stroke);
-            } else if self.show_travel_moves {
-                draw_dashed_line(&painter, p0, p1, travel_stroke, 5.0, 4.0);
+        if !segments.is_empty() {
+            if self.sim_progress >= 0.9999 {
+                for seg in segments {
+                    let p0 = mm_to_screen(seg.from);
+                    let p1 = mm_to_screen(seg.to);
+                    if seg.is_draw {
+                        painter.line_segment([p0, p1], draw_stroke);
+                    } else if self.show_travel_moves {
+                        draw_dashed_line(&painter, p0, p1, travel_stroke, 5.0, 4.0);
+                    }
+                }
+            } else {
+                let (active_idx, frac) = sample_sim_segment(segments, self.sim_progress);
+                for (idx, seg) in segments.iter().enumerate() {
+                    let p0 = mm_to_screen(seg.from);
+                    let p1 = mm_to_screen(seg.to);
+                    if idx < active_idx {
+                        if seg.is_draw {
+                            painter.line_segment([p0, p1], draw_stroke);
+                        } else if self.show_travel_moves {
+                            draw_dashed_line(&painter, p0, p1, travel_stroke, 5.0, 4.0);
+                        }
+                    } else if idx == active_idx {
+                        let p_mid = p0.lerp(p1, frac);
+                        if seg.is_draw {
+                            painter.line_segment([p0, p_mid], draw_stroke);
+                            painter.line_segment([p_mid, p1], ghost_stroke);
+                        } else if self.show_travel_moves {
+                            draw_dashed_line(&painter, p0, p_mid, travel_stroke, 5.0, 4.0);
+                        }
+                        sim_head = Some((p_mid, seg.is_draw));
+                    } else if seg.is_draw {
+                        painter.line_segment([p0, p1], ghost_stroke);
+                    }
+                }
+                if self.sim_progress <= 0.0001 {
+                    let first = &segments[0];
+                    sim_head = Some((mm_to_screen(first.from), first.is_draw));
+                }
             }
-            sim_head = Some((p1, seg.is_draw));
         }
 
         // Live free-draw preview stroke
@@ -765,19 +804,72 @@ impl BedCanvasState {
                 if self.sim_progress >= 0.999 {
                     self.sim_progress = 0.0;
                 }
+                self.sim_last_frame = Instant::now();
                 self.sim_playing = !self.sim_playing;
             }
-            ui.add_enabled(
+            if ui
+                .add_enabled(!segments.is_empty(), egui::Button::new("Reset"))
+                .clicked()
+            {
+                self.sim_playing = false;
+                self.sim_progress = 0.0;
+            }
+            ui.separator();
+            for &spd in &[1.0_f32, 2.0, 5.0, 10.0, 25.0] {
+                if ui
+                    .selectable_label((self.sim_speed - spd).abs() < 0.1, format!("{spd:.0}x"))
+                    .on_hover_text(format!("Simulation speed: {spd:.0}x real plot time"))
+                    .clicked()
+                {
+                    self.sim_speed = spd;
+                }
+            }
+            ui.separator();
+            let slider = ui.add_enabled(
                 !segments.is_empty(),
-                egui::Slider::new(&mut self.sim_progress, 0.0..=1.0)
-                    .show_value(false)
-                    .text("Preview Progress"),
+                egui::Slider::new(&mut self.sim_progress, 0.0..=1.0).show_value(false),
             );
-            ui.monospace(format!("{:.0}%", self.sim_progress * 100.0));
+            if slider.changed() {
+                self.sim_playing = false;
+            }
+            let sim_cur = stats.estimated_seconds * (self.sim_progress as f64);
+            ui.monospace(format!(
+                "{:>3.0}%  ({} / {})",
+                self.sim_progress * 100.0,
+                format_duration(sim_cur),
+                stats.formatted_time()
+            ));
         });
 
         result
     }
+}
+
+/// Map normalized simulation progress `0.0..=1.0` to `(active_segment_index, segment_fraction)`
+/// weighted by segment length so the pen moves smoothly across long and short segments alike.
+fn sample_sim_segment(segments: &[ToolpathSegment], progress: f32) -> (usize, f32) {
+    if segments.is_empty() {
+        return (0, 0.0);
+    }
+    let p = progress.clamp(0.0, 1.0) as f64;
+    let total_w: f64 = segments
+        .iter()
+        .map(|s| s.from.dist(s.to).max(0.5))
+        .sum();
+    if total_w <= 1e-6 {
+        return (0, 0.0);
+    }
+    let target = p * total_w;
+    let mut acc = 0.0;
+    for (i, s) in segments.iter().enumerate() {
+        let w = s.from.dist(s.to).max(0.5);
+        if acc + w >= target || i + 1 == segments.len() {
+            let frac = ((target - acc) / w).clamp(0.0, 1.0) as f32;
+            return (i, frac);
+        }
+        acc += w;
+    }
+    (segments.len() - 1, 1.0)
 }
 
 fn draw_dashed_line(
