@@ -1,6 +1,6 @@
 [package]
 name = "pen-plotter-g-code-editor"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "High-performance Rust GRBL Pen Plotter G-Code Editor & PNG/JPEG-to-Vector converter with a LaserGRBL-inspired UI"
 

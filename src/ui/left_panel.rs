@@ -38,6 +38,10 @@ pub fn draw_grbl_control_panel(
     let mut actions = ControlPanelActions::default();
     let pal = ThemePalette::from_ui(ui);
 
+    ScrollArea::vertical()
+        .id_salt("grbl_control_panel_scroll")
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
     // 1. Machine Status & DRO Readout
     egui::Frame::group(ui.style())
         .fill(pal.card)
@@ -153,12 +157,13 @@ pub fn draw_grbl_control_panel(
         });
     });
 
-    let console_h = (ui.available_height() - 285.0).max(140.0);
+    let console_h = (ui.available_height() - 340.0).clamp(90.0, 260.0);
     egui::Frame::group(ui.style())
         .fill(pal.console_bg)
         .show(ui, |ui| {
             ScrollArea::vertical()
                 .id_salt("grbl_console_scroll")
+                .min_scrolled_height(console_h)
                 .max_height(console_h)
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
@@ -365,6 +370,7 @@ pub fn draw_grbl_control_panel(
         {
             grbl.soft_reset();
         }
+    });
     });
 
     actions
