@@ -1,18 +1,21 @@
-<<<<<<< HEAD
-# Ink Code
+<div align="center">
+  <img src="assets/icon.png" alt="Ink Code Logo" width="96" height="96" />
+  <h1>Ink Code</h1>
+  <p><strong>GRBL Pen Plotter G-Code Sender, Vector Studio &amp; Stepper Music for Windows</strong></p>
 
-[![Release](https://img.shields.io/github/v/release/abdelrahmantareksalah/Ink-code?display_name=tag&style=flat-square&color=1D4ED8)](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-059669?style=flat-square)](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)
-[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20egui-D97706?style=flat-square)](https://www.rust-lang.org/)
-[![GRBL](https://img.shields.io/badge/Firmware-GRBL%201.1-DC2626?style=flat-square)](https://github.com/gnea/grbl)
+  [![Release](https://img.shields.io/github/v/release/abdelrahmantareksalah/Ink-code?display_name=tag&style=flat-square&color=1D4ED8)](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)
+  [![Platform](https://img.shields.io/badge/Platform-Windows%20x64-059669?style=flat-square)](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)
+  [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20egui-D97706?style=flat-square)](https://www.rust-lang.org/)
+  [![GRBL](https://img.shields.io/badge/Firmware-GRBL%201.1-DC2626?style=flat-square)](https://github.com/gnea/grbl)
+</div>
 
-**Ink Code** is a fast, native **Rust** desktop **GRBL pen plotter G-code sender**, **vector studio**, and **image-to-G-code converter** for Windows. Designed for DIY pen plotters, CoreXY plotters, and CNC drawing machines, Ink Code combines live serial machine control, a built-in drawing & image-vectorization studio, path-optimized G-code generation, and **Stepper Music** in one lightweight app.
+**Ink Code** is a fast, native **Rust** desktop **GRBL pen plotter G-code sender**, **vector studio**, and **image-to-G-code converter** for Windows. Built for DIY pen plotters, CoreXY plotters, and CNC drawing machines, it combines live serial machine control, a built-in drawing & image-vectorization studio, path-optimized G-code generation, and **Stepper Music** in one lightweight installer.
 
 ---
 
 ## Download (Windows 64-bit)
 
-Download the latest standalone Windows installer from the **[Releases](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)** page (`InkCode-v1.0.0-win64-Setup.exe`) and run it — no Rust toolchain or extra dependencies required.
+Download the latest standalone Windows installer from **[Releases](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)** (`InkCode-v1.0.0-win64-Setup.exe`) and run it — no Rust toolchain or extra dependencies required.
 
 ---
 
@@ -21,7 +24,7 @@ Download the latest standalone Windows installer from the **[Releases](https://g
 ### Control Workspace & GRBL 1.1 Serial Sender
 - **Live Serial Connection**: Auto-detect COM ports, selectable baud rates (`115200`, `250000`, `57600`), automatic disconnect detection, and interactive GRBL console with command history.
 - **DRO & Machine Status**: Real-time `Idle / Run / Hold / ALARM / Home` badge, X/Y/Z coordinates, feed rate readout, and live limit-switch pin indicators.
-- **Jog Pad & Pen Quick Actions**: 3×3 directional jog pad with configurable step (`0.1–50 mm`) and feed speed, plus **Pen UP**, **Pen DOWN**, **Pen Tap Test**, **Frame**, **Home (`$H`)**, **Unlock (`$X`)**, **Zero XY**, and **Resume Last Session (`G92`)**.
+- **Jog Pad & Pen Quick Actions**: 3×3 directional jog pad with configurable step (`0.1–50 mm`) and feed speed, plus **Pen UP**, **Pen DOWN**, **Pen Tap Test**, **Frame**, **Home (`$H`)**, **Unlock (`$X`)**, and **Zero XY**.
 - **2D Bed Visualizer & Simulator**: Interactive millimeter bed preview with rapid travel (`G0`) toggle, bounds checking, and stroke-by-stroke simulation scrubber.
 
 ### Studio & Image-to-Vector Pipeline (`PNG / JPEG / BMP / WebP / SVG → G-Code`)
@@ -55,11 +58,3 @@ To build the versioned Windows `.exe` installer (`dist\InkCode-v<version>-win64-
 ```powershell
 .\build-installer.bat
 ```
-=======
-# Ink Code
-
-[![Release](https://img.shields.io/github/v/release/abdelrahmantareksalah/Ink-code?display_name=tag&style=flat-square&color=1D4ED8)](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)
-[![Platform](https://img.shields.io/badge/Platform-Windows%20x64-059669?style=flat-square)](https://github.com/abdelrahmantareksalah/Ink-code/releases/latest)
-[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust%20%2B%20egui-D97706?style=flat-square)](https://www.rust-lang.org/)
-[![GRBL](https://img.shields.io/badge/Firmware-GRBL%201.1-DC2626?style=flat-square)](https://github.com/gnea/grbl)
-
