@@ -255,6 +255,69 @@ impl PlotterApp {
         }
     }
 
+    fn draw_preview_playback_card(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::group(ui.style())
+            .corner_radius(6.0)
+            .inner_margin(8.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("PLOT PREVIEW").size(11.0).strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.monospace(format!("{:>3.0}%", self.canvas.sim_progress * 100.0));
+                    });
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    let (play_icon, play_label) = if self.canvas.sim_playing {
+                        (Icon::Pause, "Pause")
+                    } else {
+                        (Icon::Play, "Run Preview")
+                    };
+                    if ui
+                        .add_enabled_ui(!self.segments.is_empty(), |ui| {
+                            icon_button(ui, play_icon, play_label)
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        if self.canvas.sim_progress >= 0.999 {
+                            self.canvas.sim_progress = 0.0;
+                        }
+                        self.canvas.sim_last_frame = Instant::now();
+                        self.canvas.sim_playing = !self.canvas.sim_playing;
+                    }
+                    if ui
+                        .add_enabled(!self.segments.is_empty(), egui::Button::new("Reset"))
+                        .clicked()
+                    {
+                        self.canvas.sim_playing = false;
+                        self.canvas.sim_progress = 0.0;
+                    }
+                });
+                ui.add_space(3.0);
+                ui.horizontal(|ui| {
+                    for &spd in &[1.0_f32, 5.0, 10.0, 25.0] {
+                        if ui
+                            .selectable_label(
+                                (self.canvas.sim_speed - spd).abs() < 0.1,
+                                format!("{spd:.0}x"),
+                            )
+                            .clicked()
+                        {
+                            self.canvas.sim_speed = spd;
+                        }
+                    }
+                });
+                let slider = ui.add_enabled(
+                    !self.segments.is_empty(),
+                    egui::Slider::new(&mut self.canvas.sim_progress, 0.0..=1.0).show_value(false),
+                );
+                if slider.changed() {
+                    self.canvas.sim_playing = false;
+                }
+            });
+    }
+
     fn pen_up_gcode(&self) -> String {
         match self.pen.mechanism {
             PenMechanism::ZAxis => format!("G90 G0 Z{:.2}", self.pen.z_up_mm),
@@ -1483,6 +1546,8 @@ impl eframe::App for PlotterApp {
                     .resizable(false)
                     .exact_width(275.0)
                     .show(ctx, |ui| {
+                        self.draw_preview_playback_card(ui);
+                        ui.add_space(6.0);
                         self.twin_3d.draw_sidebar(
                             ui,
                             active_pose.0 as f32,
@@ -1506,6 +1571,8 @@ impl eframe::App for PlotterApp {
                     .resizable(false)
                     .exact_width(275.0)
                     .show(ctx, |ui| {
+                        self.draw_preview_playback_card(ui);
+                        ui.add_space(6.0);
                         let act = draw_physics_sidebar(ui, &mut self.physics_params);
                         if act.run_analysis {
                             self.physics_analysis =

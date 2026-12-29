@@ -3,11 +3,3 @@
 Cargo.lock
 **/*.rs.bk
 *.pdb
-
-# Local-only 3D Twin & Physics Lab
-assets/3d/
-*.glb
-src/glb_loader.rs
-src/twin_3d.rs
-src/physics_sim.rs
-src/ui/physics_view.rs
