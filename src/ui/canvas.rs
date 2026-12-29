@@ -847,7 +847,7 @@ impl BedCanvasState {
 
 /// Map normalized simulation progress `0.0..=1.0` to `(active_segment_index, segment_fraction)`
 /// weighted by segment length so the pen moves smoothly across long and short segments alike.
-fn sample_sim_segment(segments: &[ToolpathSegment], progress: f32) -> (usize, f32) {
+pub fn sample_sim_segment(segments: &[ToolpathSegment], progress: f32) -> (usize, f32) {
     if segments.is_empty() {
         return (0, 0.0);
     }

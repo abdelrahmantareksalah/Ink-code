@@ -1,11 +1,14 @@
 mod gcode;
+mod glb_loader;
 mod grbl;
 mod music;
 mod music_import;
 mod persistence;
+mod physics_sim;
 mod sketch;
 mod studio;
 mod svg_io;
+mod twin_3d;
 mod twin_bridge;
 mod types;
 mod ui;
@@ -35,6 +38,7 @@ fn main() -> eframe::Result<()> {
     }
 
     let options = eframe::NativeOptions {
+        depth_buffer: 24,
         viewport,
         ..Default::default()
     };

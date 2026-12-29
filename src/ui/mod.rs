@@ -2,6 +2,7 @@ pub mod canvas;
 pub mod icons;
 pub mod left_panel;
 pub mod music_view;
+pub mod physics_view;
 pub mod settings_view;
 pub mod theme;
 
@@ -24,17 +25,22 @@ use crate::music_import::{
     MusicImportOptions, MusicVoiceMode, MUSIC_FILE_EXTENSIONS,
 };
 use crate::persistence::{load_state, save_state, PersistedState, PlotterProfile};
+use crate::physics_sim::{
+    run_circle_error_analysis, CircleAnalysisResult, LivePhysicsTracker, PlotterPhysicsParams,
+};
 use crate::studio::{StudioFrameActions, StudioState};
 use crate::svg_io::{export_svg_file, vector_to_svg_string};
+use crate::twin_3d::Twin3dViewer;
 use crate::twin_bridge::TwinBridge;
 use crate::types::{
     format_duration, BedSettings, PaperPreset, PenMechanism, PenSettings, PlotStats,
     ToolpathSegment, TransformSettings, VectorDocument,
 };
-use crate::ui::canvas::{BedCanvasState, CanvasTool};
+use crate::ui::canvas::{sample_sim_segment, BedCanvasState, CanvasTool};
 use crate::ui::icons::{icon_button, icon_button_colored, icon_tab, paint_icon, Icon};
 use crate::ui::left_panel::draw_grbl_control_panel;
 use crate::ui::music_view::draw_music_workspace;
+use crate::ui::physics_view::{draw_physics_dashboard, draw_physics_sidebar};
 use crate::ui::settings_view::{draw_settings_page, SettingsSection};
 use crate::ui::theme::{AppTheme, ThemePalette};
 use crate::vectorizer::VectorizeSettings;
@@ -45,6 +51,8 @@ enum Workspace {
     Control,
     Studio,
     Gcode,
+    Twin3d,
+    Physics,
     Music,
     Settings,
 }
@@ -61,6 +69,7 @@ pub struct PlotterApp {
     was_connected: bool,
     manual_disconnect: bool,
     twin_bridge: TwinBridge,
+    twin_3d: Twin3dViewer,
     last_twin_pub: Instant,
     available_ports: Vec<String>,
     selected_port: String,
@@ -124,6 +133,13 @@ pub struct PlotterApp {
     music_file_status: String,
     music_preview_stats: Option<MusicGcodeStats>,
     music_preview_dirty: bool,
+
+    // Physics & Error Analysis Dashboard
+    physics_params: PlotterPhysicsParams,
+    physics_tracker: LivePhysicsTracker,
+    physics_analysis: Option<CircleAnalysisResult>,
+    physics_mag: f32,
+    last_physics_tick: Instant,
 }
 
 impl PlotterApp {
@@ -170,6 +186,7 @@ impl PlotterApp {
             was_connected: false,
             manual_disconnect: false,
             twin_bridge: TwinBridge::new(),
+            twin_3d: Twin3dViewer::default(),
             last_twin_pub: Instant::now(),
             available_ports: ports,
             selected_port,
@@ -230,6 +247,11 @@ impl PlotterApp {
             music_file_status: String::new(),
             music_preview_stats: None,
             music_preview_dirty: false,
+            physics_params: PlotterPhysicsParams::default(),
+            physics_tracker: LivePhysicsTracker::default(),
+            physics_analysis: None,
+            physics_mag: 50.0,
+            last_physics_tick: Instant::now(),
         }
     }
 
@@ -762,31 +784,75 @@ impl eframe::App for PlotterApp {
         if grbl_state.connected {
             self.last_known_mpos = grbl_state.mpos;
         }
-        if grbl_state.connected || grbl_state.streaming {
-            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        if grbl_state.connected || grbl_state.streaming || self.canvas.sim_playing {
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(500));
         }
 
+        // Advance Control preview simulation even when viewing 3D Twin or Physics!
+        if self.canvas.sim_playing && self.workspace != Workspace::Control && !self.segments.is_empty() {
+            let now = Instant::now();
+            let dt = now
+                .duration_since(self.canvas.sim_last_frame)
+                .as_secs_f32()
+                .clamp(0.001, 0.05);
+            self.canvas.sim_last_frame = now;
+            let total_sec = (self.stats.estimated_seconds as f32).max(1.5);
+            self.canvas.sim_progress += (dt * self.canvas.sim_speed) / total_sec;
+            if self.canvas.sim_progress >= 1.0 {
+                self.canvas.sim_progress = 1.0;
+                self.canvas.sim_playing = false;
+            }
+        }
+
+        // Compute active machine pose (live GRBL streaming > Control Simulate preview > GRBL mpos)
+        let active_pose: (f64, f64, bool) = if grbl_state.streaming {
+            (grbl_state.cmd_pos[0], grbl_state.cmd_pos[1], grbl_state.pen_down)
+        } else if (self.canvas.sim_playing
+            || (self.canvas.sim_progress > 0.0 && self.canvas.sim_progress < 0.9999))
+            && !self.segments.is_empty()
+        {
+            let (idx, frac) = sample_sim_segment(&self.segments, self.canvas.sim_progress);
+            let seg = &self.segments[idx];
+            let f = frac as f64;
+            let x = seg.from.x + (seg.to.x - seg.from.x) * f;
+            let y = seg.from.y + (seg.to.y - seg.from.y) * f;
+            (x, y, seg.is_draw)
+        } else {
+            (grbl_state.mpos[0], grbl_state.mpos[1], grbl_state.pen_down)
+        };
+
         // Stream live pen movement, pen-down state & timing to CNC Digital Twin (25 Hz)
+        let phys_dt = self.last_physics_tick.elapsed().as_secs_f64();
+        if phys_dt >= 0.015 {
+            self.last_physics_tick = Instant::now();
+            self.physics_tracker.update(
+                active_pose.0,
+                active_pose.1,
+                active_pose.2,
+                phys_dt,
+                &self.physics_params,
+            );
+        }
+
         if self.last_twin_pub.elapsed() >= std::time::Duration::from_millis(40) {
             self.last_twin_pub = Instant::now();
-            let pos = if grbl_state.streaming {
-                grbl_state.cmd_pos
-            } else {
-                grbl_state.mpos
-            };
             self.twin_bridge.publish_live(
-                pos,
-                grbl_state.pen_down,
+                [active_pose.0, active_pose.1, grbl_state.mpos[2]],
+                active_pose.2,
                 grbl_state.feed_rate,
-                grbl_state.streaming,
+                grbl_state.streaming || self.canvas.sim_playing,
                 grbl_state.paused,
                 grbl_state.stream_sent,
                 grbl_state.stream_total,
                 grbl_state.stream_elapsed_sec,
                 self.stats.estimated_seconds,
-                grbl_state.status.label(),
+                if self.canvas.sim_playing && !grbl_state.streaming {
+                    "Preview"
+                } else {
+                    grbl_state.status.label()
+                },
             );
         }
 
@@ -1007,6 +1073,20 @@ impl eframe::App for PlotterApp {
                     Workspace::Gcode,
                     Icon::Code,
                     gcode_label,
+                );
+                icon_tab(
+                    ui,
+                    &mut self.workspace,
+                    Workspace::Twin3d,
+                    Icon::Layers,
+                    "3D Twin",
+                );
+                icon_tab(
+                    ui,
+                    &mut self.workspace,
+                    Workspace::Physics,
+                    Icon::Bolt,
+                    "Physics",
                 );
                 icon_tab(
                     ui,
@@ -1398,6 +1478,49 @@ impl eframe::App for PlotterApp {
                         }
                     });
             }
+            Workspace::Twin3d => {
+                egui::SidePanel::left("twin_3d_sidebar")
+                    .resizable(false)
+                    .exact_width(275.0)
+                    .show(ctx, |ui| {
+                        self.twin_3d.draw_sidebar(
+                            ui,
+                            active_pose.0 as f32,
+                            active_pose.1 as f32,
+                            active_pose.2,
+                            if self.canvas.sim_playing && !grbl_state.streaming {
+                                "Preview"
+                            } else {
+                                grbl_state.status.label()
+                            },
+                            self.bed.width_mm as f32,
+                            self.bed.height_mm as f32,
+                        );
+                    });
+            }
+            Workspace::Physics => {
+                if self.physics_analysis.is_none() {
+                    self.physics_analysis = Some(run_circle_error_analysis(&self.physics_params));
+                }
+                egui::SidePanel::left("physics_sidebar")
+                    .resizable(false)
+                    .exact_width(275.0)
+                    .show(ctx, |ui| {
+                        let act = draw_physics_sidebar(ui, &mut self.physics_params);
+                        if act.run_analysis {
+                            self.physics_analysis =
+                                Some(run_circle_error_analysis(&self.physics_params));
+                            self.set_toast("7-case circle error analysis complete.", false);
+                        }
+                        if act.reset_tracker {
+                            self.physics_tracker.reset(
+                                active_pose.0,
+                                active_pose.1,
+                                &self.physics_params,
+                            );
+                        }
+                    });
+            }
             Workspace::Studio | Workspace::Gcode | Workspace::Music | Workspace::Settings => {}
         }
 
@@ -1416,6 +1539,30 @@ impl eframe::App for PlotterApp {
             .show(ctx, |ui| match self.workspace {
             Workspace::Control => {
                 self.draw_bed_preview_canvas(ui, grbl_state.connected, grbl_state.mpos);
+            }
+            Workspace::Twin3d => {
+                self.twin_3d.draw_viewport(
+                    ui,
+                    active_pose.0 as f32,
+                    active_pose.1 as f32,
+                    active_pose.2,
+                    self.bed.width_mm as f32,
+                    self.bed.height_mm as f32,
+                    self.pen.pen_tip_mm as f32,
+                    self.canvas.sim_progress,
+                    &self.segments,
+                );
+            }
+            Workspace::Physics => {
+                let checks = self.physics_params.derived();
+                draw_physics_dashboard(
+                    ui,
+                    &self.physics_params,
+                    &checks,
+                    &self.physics_tracker,
+                    self.physics_analysis.as_ref(),
+                    &mut self.physics_mag,
+                );
             }
             Workspace::Music => {
                 let pen_up = self.pen_up_gcode();
