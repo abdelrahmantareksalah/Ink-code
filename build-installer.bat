@@ -166,7 +166,34 @@ Write-Host "=== Ink Code Universal Installer Builder (v$Version) ===" -Foregroun
 
 if (-not $SkipBuild) {
     Write-Host "[1/3] Building pen-plotter-g-code-editor v$Version (release)..." -ForegroundColor Cyan
-    cargo build --release
+    $cargoBin = Join-Path $env:USERPROFILE ".cargo\bin"
+    if ((Test-Path $cargoBin) -and ($env:PATH -notlike "*$cargoBin*")) {
+        $env:PATH = "$cargoBin;$env:PATH"
+    }
+    $vcvars = $null
+    if (-not (Get-Command link.exe -ErrorAction SilentlyContinue)) {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+        if (Test-Path $vswhere) {
+            $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath 2>$null
+            if ($vsPath) {
+                $cand = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+                if (Test-Path $cand) { $vcvars = $cand }
+            }
+        }
+        if (-not $vcvars) {
+            foreach ($pf in @($env:ProgramFiles, ${env:ProgramFiles(x86)})) {
+                if ($pf) {
+                    $found = Get-ChildItem -Path (Join-Path $pf "Microsoft Visual Studio") -Filter "vcvars64.bat" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
+                    if ($found) { $vcvars = $found.FullName; break }
+                }
+            }
+        }
+    }
+    if ($vcvars) {
+        cmd.exe /c "`"$vcvars`" && cargo build --release"
+    } else {
+        cargo build --release
+    }
     if ($LASTEXITCODE -ne 0) {
         throw "cargo build --release failed with exit code $LASTEXITCODE."
     }
